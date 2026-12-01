@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "site",
+  "description": "Le site Medflix peut parler au logiciel : suivi du chargement, raccourcis clavier, liens externes.",
+  "windows": ["main"],
+  "remote": {
+    "urls": ["https://medflix.ranafoutz.workers.dev/*"]
+  },
+  "permissions": ["core:default"]
+}

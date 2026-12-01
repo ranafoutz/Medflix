@@ -1,0 +1,5 @@
+app/target/
+app/gen/
+node_modules/
+.env
+*.log

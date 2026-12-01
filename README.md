@@ -1,1 +1,56 @@
-# Medflix
+# Medflix pour Windows
+
+Le logiciel PC de Medflix, écrit en Rust avec [Tauri](https://tauri.app). C'est une « coque » : il affiche le site
+https://medflix.ranafoutz.workers.dev et ajoute ce qu'un navigateur ne sait pas faire, comme ouvrir les films dans VLC.
+
+Il remplace l'ancienne version Electron (0.14.0). L'installateur passe d'environ 108 Mo à une dizaine.
+
+## Ce que fait le logiciel
+
+- **Lecture dans VLC** : un clic sur « Ouvrir dans VLC », ou sur l'affiche d'une fiche, lance le film en plein écran.
+  Sans VLC, c'est le lecteur Windows par défaut qui s'ouvre. Medflix s'efface pendant la lecture et revient à la fin.
+- **Sécurité** : seules les vidéos du dossier choisi sur le PC peuvent être ouvertes. Le site n'est jamais cru sur parole.
+- **Film déplacé** : si le chemin envoyé par le site est faux, Medflix cherche le même nom de fichier dans le dossier
+  choisi, sous-dossiers compris, et propose les exemplaires un par un s'il y en a plusieurs.
+- **OneDrive** : un film « en ligne uniquement » est d'abord téléchargé, avec l'affiche, une barre de progression
+  et le temps restant. Échap ou un clic à côté réduit la grande vue en mini barre. On peut annuler.
+- **Profil** : l'écran « Qui regarde ? » s'affiche à chaque lancement (F5 garde le profil choisi).
+- **Liens externes** : ils s'ouvrent dans le navigateur habituel.
+- **Une seule fenêtre** : relancer Medflix ramène la fenêtre déjà ouverte.
+
+Le dossier des films choisi dans l'ancienne version est repris automatiquement.
+
+## Raccourcis
+
+| Touche | Action |
+| --- | --- |
+| Échap | Quitter le plein écran (toujours en premier) |
+| F11 | Plein écran / fenêtre |
+| F5 ou Ctrl+R | Recharger le site |
+| Ctrl+O | Choisir le dossier des films |
+| Ctrl+Q | Quitter |
+
+## Fabrication
+
+L'installateur est fabriqué automatiquement par GitHub (onglet **Actions**) à chaque modification du dossier `app/`.
+Il se télécharge en bas de la page de la dernière exécution, dans « Artifacts ».
+Une version taguée `v…` est en plus publiée dans **Releases**.
+
+Sur un PC Windows avec Rust et Node :
+
+```
+cd app
+npm install --global @tauri-apps/cli@^2
+cargo test
+tauri build
+```
+
+## Organisation
+
+- `app/src/main.rs` : fenêtre, lecture, dialogues, téléchargement OneDrive.
+- `app/src/paths.rs` : contrôle des liens `vlc://` et des chemins (tests compris).
+- `app/src/find.rs` : recherche d'un film par son nom.
+- `app/src/cloud.rs` : fichiers OneDrive.
+- `app/src/stats.rs` : débit et temps restant.
+- `app/scripts/` : ajouts au site (fiche allégée, barre étoilée, suivi du chargement, raccourcis).
+- `app/capabilities/site.json` : ce que le site a le droit de demander au logiciel.

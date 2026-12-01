@@ -1,0 +1,566 @@
+//! Medflix pour Windows : une fenêtre qui affiche le site et ouvre les films dans VLC.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod cloud;
+mod find;
+mod paths;
+mod stats;
+
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::webview::PageLoadEvent;
+use tauri::window::{Color, ProgressBarState, ProgressBarStatus};
+use tauri::{AppHandle, Manager, State, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_opener::OpenerExt;
+
+const SITE: &str = "https://medflix.ranafoutz.workers.dev";
+
+/// Scripts ajoutés au site : démarrage, puis fiche allégée, barre étoilée et suivi du chargement.
+fn page_script() -> String {
+    format!(
+        "{start}\n;(() => {{\n  if (window.location.origin !== {site:?}) return;\n  const run = () => {{\n{inject}\n;\n{sky}\n;\n{mini}\n  }};\n  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run, {{ once: true }});\n  else run();\n}})();",
+        start = include_str!("../scripts/start.js"),
+        site = SITE,
+        inject = include_str!("../scripts/inject.js"),
+        sky = include_str!("../scripts/sky.js"),
+        mini = include_str!("../scripts/mini.js"),
+    )
+}
+
+/// État partagé du logiciel.
+#[derive(Default)]
+struct Shared {
+    busy: AtomicBool,
+    players: AtomicUsize,
+    was_fullscreen: AtomicBool,
+    choosing: Mutex<()>,
+    /// Dernière réponse du suivi affiché dans la page.
+    report: Mutex<Option<Value>>,
+}
+
+fn window(app: &AppHandle) -> Option<WebviewWindow> {
+    app.get_webview_window("main")
+}
+
+fn is_site(url: &Url) -> bool {
+    url.origin().ascii_serialization() == SITE
+}
+
+// ---------- Réglages : le dossier des films ----------
+
+fn config_file(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|d| d.join("reglages.json"))
+}
+
+/// Dossier des films : le nôtre, sinon celui de l'ancienne appli (Electron) pour ne rien perdre.
+fn read_root(app: &AppHandle) -> Option<String> {
+    let mut files: Vec<PathBuf> = config_file(app).into_iter().collect();
+    if let Ok(roaming) = std::env::var("APPDATA") {
+        for old in ["Medflix", "Med-Flix", "Popcorn", "CocPorn"] {
+            files.push(PathBuf::from(&roaming).join(old).join("reglages.json"));
+        }
+    }
+    files.iter().find_map(|f| {
+        let text = std::fs::read_to_string(f).ok()?;
+        let v: Value = serde_json::from_str(&text).ok()?;
+        v.get("root")?.as_str().map(str::to_string)
+    })
+}
+
+fn write_root(app: &AppHandle, root: &str) {
+    if let Some(file) = config_file(app) {
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, json!({ "root": root }).to_string());
+    }
+}
+
+// ---------- Fenêtres de dialogue (appelées hors du fil principal) ----------
+
+/// Question à deux boutons ; vrai si le premier est choisi.
+fn ask(app: &AppHandle, message: &str, detail: &str, yes: &str, no: &str) -> bool {
+    let mut d = app
+        .dialog()
+        .message(format!("{message}\n\n{detail}"))
+        .title("Medflix")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(yes.into(), no.into()));
+    if let Some(w) = window(app) {
+        d = d.parent(&w);
+    }
+    d.blocking_show()
+}
+
+fn warn(app: &AppHandle, message: &str, detail: &str) {
+    let text = if detail.is_empty() {
+        message.to_string()
+    } else {
+        format!("{message}\n\n{detail}")
+    };
+    let mut d = app
+        .dialog()
+        .message(text)
+        .title("Medflix")
+        .kind(MessageDialogKind::Warning);
+    if let Some(w) = window(app) {
+        d = d.parent(&w);
+    }
+    d.blocking_show();
+}
+
+/// Une seule fenêtre de choix à la fois ; le dossier n'est gardé que s'il contient au moins une vidéo.
+fn choose_root(app: &AppHandle) -> Option<String> {
+    let shared = app.state::<Shared>();
+    let Ok(_guard) = shared.choosing.try_lock() else {
+        return None;
+    };
+    let mut start = read_root(app);
+    loop {
+        let mut picker = app
+            .dialog()
+            .file()
+            .set_title("Choisir le dossier qui contient TOUS tes films");
+        if let Some(dir) = start.as_deref().filter(|d| find::is_folder(d)) {
+            picker = picker.set_directory(dir);
+        }
+        if let Some(w) = window(app) {
+            picker = picker.set_parent(&w);
+        }
+        let chosen = picker.blocking_pick_folder()?.into_path().ok()?;
+        let root = chosen.to_string_lossy().into_owned();
+        let count = find::count_videos(&chosen);
+        if count == 0 {
+            if ask(
+                app,
+                "Aucune vidéo dans ce dossier",
+                &root,
+                "Choisir un autre dossier",
+                "Annuler",
+            ) {
+                start = Some(root);
+                continue;
+            }
+            return None;
+        }
+        let s = if count > 1 { "s" } else { "" };
+        let keep = ask(
+            app,
+            &format!("{count} vidéo{s} trouvée{s}"),
+            &format!("{root}\n\nSous-dossiers compris. Si le nombre paraît trop faible, choisis le dossier du dessus."),
+            "Utiliser ce dossier",
+            "Choisir un autre",
+        );
+        if !keep {
+            start = Some(root);
+            continue;
+        }
+        write_root(app, &root);
+        return Some(root);
+    }
+}
+
+/// Dossier enregistré et toujours présent, sinon on le redemande.
+fn ensure_root(app: &AppHandle) -> Option<String> {
+    match read_root(app) {
+        Some(root) if find::is_folder(&root) => Some(root),
+        Some(root) => {
+            if ask(
+                app,
+                "Ton dossier de films est introuvable",
+                &root,
+                "Choisir le dossier",
+                "Annuler",
+            ) {
+                choose_root(app)
+            } else {
+                None
+            }
+        }
+        None => choose_root(app),
+    }
+}
+
+/// Chemin à lire : celui du site s'il est bon, sinon le même nom de fichier dans le dossier choisi.
+fn locate(
+    app: &AppHandle,
+    root: &str,
+    wanted: Option<&str>,
+    name: &str,
+    retry: bool,
+) -> Option<String> {
+    // Contrôle AVANT tout accès au fichier.
+    if let Some(w) = wanted {
+        if paths::is_allowed(root, w) && std::path::Path::new(w).exists() {
+            return Some(w.to_string());
+        }
+    }
+    // Le nom seul doit désigner une vidéo ; la recherche ne sort pas du dossier choisi.
+    let matches: Vec<String> = if paths::is_allowed_name(root, name) {
+        find::find_by_name(root, name)
+            .into_iter()
+            .filter(|m| paths::is_allowed(root, m))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if matches.is_empty() {
+        let change = ask(
+            app,
+            "Film introuvable dans ton dossier",
+            &format!(
+                "{name}\n\nDossier fouillé, sous-dossiers compris :\n{root}\n\nLe film a peut-être été renommé ou supprimé, ou ce n'est pas le bon dossier."
+            ),
+            if retry { "Choisir un autre dossier" } else { "OK" },
+            "Fermer",
+        );
+        if !change || !retry {
+            return None;
+        }
+        let other = choose_root(app)?;
+        return locate(app, &other, wanted, name, false);
+    }
+    let best = find::closest(&matches, wanted.unwrap_or(name));
+    if best.len() == 1 {
+        return best.into_iter().next();
+    }
+    // Plusieurs exemplaires : on les propose un par un.
+    let choices: Vec<String> = best.into_iter().take(5).collect();
+    for (i, m) in choices.iter().enumerate() {
+        let last = i + 1 == choices.len();
+        let read = ask(
+            app,
+            "Ce film existe en plusieurs exemplaires",
+            &format!(
+                "Exemplaire {} sur {} :\n{}",
+                i + 1,
+                choices.len(),
+                paths::relative(root, m)
+            ),
+            "Lire celui-ci",
+            if last {
+                "Annuler"
+            } else {
+                "Exemplaire suivant"
+            },
+        );
+        if read {
+            return Some(m.clone());
+        }
+    }
+    None
+}
+
+// ---------- Fenêtre : s'effacer pendant la lecture ----------
+
+fn set_fullscreen(w: &WebviewWindow, on: bool) {
+    let _ = w.set_fullscreen(on);
+    let _ = w.eval(format!("window.__medflixFs = {on};"));
+}
+
+/// Medflix s'efface pour que le lecteur passe devant, même depuis le plein écran.
+fn step_aside(app: &AppHandle) {
+    let Some(w) = window(app) else { return };
+    if !w.is_minimized().unwrap_or(false) {
+        app.state::<Shared>()
+            .was_fullscreen
+            .store(w.is_fullscreen().unwrap_or(false), Ordering::Relaxed);
+    }
+    if w.is_fullscreen().unwrap_or(false) {
+        set_fullscreen(&w, false);
+    }
+    let _ = w.minimize();
+}
+
+fn come_back(app: &AppHandle) {
+    let Some(w) = window(app) else { return };
+    let _ = w.unminimize();
+    if app.state::<Shared>().was_fullscreen.load(Ordering::Relaxed) {
+        set_fullscreen(&w, true);
+    }
+    let _ = w.set_focus();
+}
+
+fn in_page(app: &AppHandle, code: &str) {
+    if let Some(w) = window(app) {
+        let _ = w.eval(format!(
+            "window.__medflixMini && window.__medflixMini.{code};"
+        ));
+    }
+}
+
+fn find_vlc() -> Option<PathBuf> {
+    ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .map(|dir| {
+            PathBuf::from(dir)
+                .join("VideoLAN")
+                .join("VLC")
+                .join("vlc.exe")
+        })
+        .find(|exe| exe.exists())
+}
+
+fn open_with_default(app: &AppHandle, file: &str) {
+    if let Err(e) = app.opener().open_path(file, None::<&str>) {
+        come_back(app);
+        warn(app, "Impossible d'ouvrir la vidéo", &e.to_string());
+    }
+}
+
+// ---------- Téléchargement OneDrive avec suivi ----------
+
+/// Renvoie true si le fichier est prêt, false si annulé ou en erreur.
+fn download_with_progress(app: &AppHandle, file: &str) -> bool {
+    let shared = app.state::<Shared>();
+    *shared.report.lock().unwrap() = None;
+    let name = std::path::Path::new(file)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let total = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+    let done = Arc::new(AtomicU64::new(0));
+    let on_disk = Arc::new(AtomicU64::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    cloud::watch_disk_size(file.to_string(), on_disk.clone(), stop.clone());
+
+    let reader = {
+        let (file, done, cancel) = (file.to_string(), done.clone(), cancel.clone());
+        std::thread::spawn(move || cloud::download(&file, &done, &cancel))
+    };
+
+    let started = Instant::now();
+    let mut stats = stats::Stats::new(total);
+    let mut target = Value::Null; // fiche suivie : titre, affiche, bande-annonce
+    let mut last_disk = 0u64;
+    while !reader.is_finished() {
+        // Une taille égale au total avant la fin ne prouve rien : on l'ignore.
+        let disk = on_disk.load(Ordering::Relaxed);
+        if disk < total {
+            last_disk = disk;
+        }
+        let m = stats.update(
+            started.elapsed().as_millis() as u64,
+            done.load(Ordering::Relaxed).max(last_disk),
+        );
+        let percent = (m.bytes * 100).checked_div(total).unwrap_or(0);
+        let label = match m.remaining {
+            Some(s) => format!("Reste env. {}", stats::format_duration(s)),
+            None => "Chargement".to_string(),
+        };
+        let view = json!({ "percent": if m.bytes > 0 { json!(percent) } else { Value::Null }, "label": label });
+        if let Some(w) = window(app) {
+            let _ = w.set_progress_bar(if m.bytes > 0 {
+                ProgressBarState {
+                    status: Some(ProgressBarStatus::Normal),
+                    progress: Some(percent),
+                }
+            } else {
+                ProgressBarState {
+                    status: Some(ProgressBarStatus::Indeterminate),
+                    progress: None,
+                }
+            });
+            let _ = w.eval(format!(
+                "window.__medflixBridge && window.__medflixBridge.tick({target}, {view}, {name});",
+                name = Value::String(name.clone())
+            ));
+        }
+        if let Some(report) = shared.report.lock().unwrap().take() {
+            if let Some(t) = report.get("target").filter(|t| !t.is_null()) {
+                target = t.clone();
+            }
+            if report.get("cancel").and_then(Value::as_bool) == Some(true) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    stop.store(true, Ordering::Relaxed);
+    let result = reader
+        .join()
+        .unwrap_or_else(|_| Err(std::io::Error::other("lecture interrompue")));
+    if let Some(w) = window(app) {
+        let _ = w.set_progress_bar(ProgressBarState {
+            status: Some(ProgressBarStatus::None),
+            progress: None,
+        });
+    }
+    // Retire le suivi et la bande-annonce avant de lancer le film.
+    in_page(app, "end()");
+    match result {
+        Ok(complete) => complete && !cancel.load(Ordering::Relaxed),
+        Err(e) => {
+            if !cancel.load(Ordering::Relaxed) {
+                warn(
+                    app,
+                    "Le téléchargement depuis OneDrive a échoué",
+                    &format!("Vérifie que OneDrive est démarré et connecté, et qu'il reste de la place sur le disque.\n\n{e}"),
+                );
+            }
+            false
+        }
+    }
+}
+
+// ---------- Lecture ----------
+
+fn play(app: &AppHandle, url: &str) {
+    let shared = app.state::<Shared>();
+    if shared.busy.swap(true, Ordering::SeqCst) {
+        // Un chargement est déjà en cours : la mini barre clignote.
+        in_page(app, "flash()");
+        return;
+    }
+    play_inner(app, url);
+    shared.busy.store(false, Ordering::SeqCst);
+}
+
+fn play_inner(app: &AppHandle, url: &str) {
+    let wanted = paths::parse_vlc_url(url);
+    let name = match &wanted {
+        Some(w) => w.rsplit('\\').next().map(str::to_string),
+        None => paths::file_name_from_vlc_url(url),
+    };
+    let Some(name) = name else {
+        return warn(app, "Lien de lecture non reconnu", "");
+    };
+    let Some(root) = ensure_root(app) else { return };
+    let Some(file) = locate(app, &root, wanted.as_deref(), &name, true) else {
+        return;
+    };
+    if cloud::is_online_only(&file) && !download_with_progress(app, &file) {
+        return;
+    }
+    step_aside(app);
+    let Some(vlc) = find_vlc() else {
+        return open_with_default(app, &file);
+    };
+    // Instance dédiée : sa fermeture signale la fin de la lecture.
+    match Command::new(vlc)
+        .args([
+            "--no-one-instance",
+            "--fullscreen",
+            "--play-and-exit",
+            &file,
+        ])
+        .spawn()
+    {
+        Ok(mut child) => {
+            let shared = app.state::<Shared>();
+            shared.players.fetch_add(1, Ordering::SeqCst);
+            let app = app.clone();
+            std::thread::spawn(move || {
+                let _ = child.wait();
+                if app.state::<Shared>().players.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    come_back(&app);
+                }
+            });
+        }
+        Err(_) => open_with_default(app, &file),
+    }
+}
+
+// ---------- Commandes appelées par le site ----------
+
+#[tauri::command]
+fn mini_report(shared: State<Shared>, report: Value) {
+    if !report.is_null() {
+        *shared.report.lock().unwrap() = Some(report);
+    }
+}
+
+#[tauri::command]
+fn window_action(app: AppHandle, action: String) {
+    let Some(w) = window(&app) else { return };
+    match action.as_str() {
+        "leave_fullscreen" => set_fullscreen(&w, false),
+        "toggle_fullscreen" => set_fullscreen(&w, !w.is_fullscreen().unwrap_or(false)),
+        "choose_root" => {
+            std::thread::spawn(move || {
+                choose_root(&app);
+            });
+        }
+        "quit" => app.exit(0),
+        _ => {}
+    }
+}
+
+#[tauri::command]
+fn open_external(app: AppHandle, url: String) {
+    if url.to_ascii_lowercase().starts_with("https://") {
+        let _ = app.opener().open_url(url, None::<&str>);
+    }
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = window(app) {
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .manage(Shared::default())
+        .invoke_handler(tauri::generate_handler![
+            mini_report,
+            window_action,
+            open_external
+        ])
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let site: Url = SITE.parse().expect("adresse du site");
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(site))
+                .title("Medflix")
+                .inner_size(1280.0, 850.0)
+                // Sous 768 px le site passe en affichage téléphone, sans le bouton de lecture.
+                .min_inner_size(820.0, 600.0)
+                .fullscreen(true)
+                .background_color(Color(0, 0, 0, 255))
+                .initialization_script(page_script())
+                .on_navigation(move |url| {
+                    if url.scheme().eq_ignore_ascii_case("vlc") {
+                        // Seule la page de Medflix peut demander une lecture.
+                        let from_site = window(&handle)
+                            .and_then(|w| w.url().ok())
+                            .map(|u| is_site(&u))
+                            .unwrap_or(false);
+                        if from_site {
+                            let (app, link) = (handle.clone(), url.to_string());
+                            std::thread::spawn(move || play(&app, &link));
+                        }
+                        return false;
+                    }
+                    if is_site(url) || url.scheme() == "about" || url.scheme() == "tauri" {
+                        return true;
+                    }
+                    // Tout le reste s'ouvre dans le navigateur habituel.
+                    if url.scheme() == "https" {
+                        let _ = handle.opener().open_url(url.as_str(), None::<&str>);
+                    }
+                    false
+                })
+                .on_page_load(|w, payload| {
+                    if payload.event() == PageLoadEvent::Finished {
+                        let fs = w.is_fullscreen().unwrap_or(false);
+                        let _ = w.eval(format!("window.__medflixFs = {fs};"));
+                    }
+                })
+                .build()?;
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("impossible de démarrer Medflix");
+}
