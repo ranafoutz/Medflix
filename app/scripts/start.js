@@ -25,6 +25,8 @@
 
   // Plein écran de la fenêtre, tenu à jour par le logiciel.
   window.__medflixFs = true;
+  // Le site sait que cette version confirme le lancement de VLC (télécommande).
+  window.__medflixCaps = { playResult: true };
 
   window.addEventListener("keydown", (event) => {
     const key = (event.key || "").toLowerCase();

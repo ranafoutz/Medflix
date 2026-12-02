@@ -501,31 +501,53 @@ fn play(app: &AppHandle, url: &str) {
     if shared.busy.swap(true, Ordering::SeqCst) {
         // Un chargement est déjà en cours : la mini barre clignote.
         in_page(app, "flash()");
+        report_play(
+            app,
+            Err("Un film est déjà en cours de préparation sur le PC."),
+        );
         return;
     }
-    play_inner(app, url);
+    let result = play_inner(app, url);
     shared.busy.store(false, Ordering::SeqCst);
+    report_play(app, result);
 }
 
-fn play_inner(app: &AppHandle, url: &str) {
+/// Dit au site (et donc à la télécommande) si la lecture a démarré.
+fn report_play(app: &AppHandle, result: Result<(), &str>) {
+    let payload = match result {
+        Ok(()) => serde_json::json!({ "ok": true }),
+        Err(message) => serde_json::json!({ "ok": false, "message": message }),
+    };
+    if let Some(page) = site(app) {
+        let _ = page.eval(format!(
+            "window.__medflixPlayResult && window.__medflixPlayResult({payload});"
+        ));
+    }
+}
+
+fn play_inner(app: &AppHandle, url: &str) -> Result<(), &'static str> {
     let wanted = paths::parse_vlc_url(url);
     let name = match &wanted {
         Some(w) => w.rsplit('\\').next().map(str::to_string),
         None => paths::file_name_from_vlc_url(url),
     };
     let Some(name) = name else {
-        return warn(app, "Lien de lecture non reconnu", "");
+        warn(app, "Lien de lecture non reconnu", "");
+        return Err("Lien de lecture non reconnu par le PC.");
     };
-    let Some(root) = ensure_root(app) else { return };
+    let Some(root) = ensure_root(app) else {
+        return Err("Aucun dossier de films choisi sur le PC.");
+    };
     let Some(file) = locate(app, &root, wanted.as_deref(), &name, true) else {
-        return;
+        return Err("Film introuvable sur le PC (ou choix annulé).");
     };
     if cloud::is_online_only(&file) && !download_with_progress(app, &file) {
-        return;
+        return Err("Le téléchargement OneDrive n'a pas abouti.");
     }
     step_aside(app);
     let Some(vlc) = find_vlc() else {
-        return open_with_default(app, &file);
+        open_with_default(app, &file);
+        return Ok(());
     };
     // Instance dédiée : sa fermeture signale la fin de la lecture.
     match Command::new(vlc)
@@ -547,8 +569,12 @@ fn play_inner(app: &AppHandle, url: &str) {
                     come_back(&app);
                 }
             });
+            Ok(())
         }
-        Err(_) => open_with_default(app, &file),
+        Err(_) => {
+            open_with_default(app, &file);
+            Ok(())
+        }
     }
 }
 
