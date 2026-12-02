@@ -759,6 +759,30 @@ fn open_external(app: AppHandle, url: String) {
     }
 }
 
+/// Mise à jour automatique : au démarrage, si une version plus récente est
+/// publiée sur GitHub, elle s'installe (fenêtre de progression Windows) puis
+/// l'appli redémarre. Rien ne se passe pendant la lecture d'un film.
+fn check_for_update(app: AppHandle) {
+    use tauri_plugin_updater::UpdaterExt;
+    tauri::async_runtime::spawn(async move {
+        let _ = tauri::async_runtime::spawn_blocking(|| {
+            std::thread::sleep(std::time::Duration::from_secs(8))
+        })
+        .await;
+        let shared = app.state::<Shared>();
+        if shared.busy.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(updater) = app.updater() else { return };
+        let Ok(Some(update)) = updater.check().await else {
+            return;
+        };
+        if update.download_and_install(|_, _| {}, || {}).await.is_ok() {
+            app.restart();
+        }
+    });
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -769,6 +793,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Shared::default())
         .invoke_handler(tauri::generate_handler![
             mini_report,
@@ -780,6 +805,7 @@ fn main() {
             renames_synced
         ])
         .setup(|app| {
+            check_for_update(app.handle().clone());
             let handle = app.handle().clone();
             let address: Url = SITE.parse().expect("adresse du site");
             // Fenêtre sans cadre Windows : une barre noire (bar.html) au-dessus du site.
