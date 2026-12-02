@@ -81,6 +81,7 @@ jobs:
           $manifest | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM target/release/bundle/nsis/latest.json
           "publish=true" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
+          exit 0
 
       - name: Publication de la nouvelle version
         if: steps.release.outputs.publish == 'true'
