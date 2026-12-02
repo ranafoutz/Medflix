@@ -56,6 +56,18 @@ pub fn find_by_name(root: &str, name: &str) -> Vec<String> {
     found
 }
 
+/// Toutes les vidéos du dossier : (chemin, nom, taille).
+pub fn list_videos(root: &str) -> Vec<(String, String, u64)> {
+    let mut found = Vec::new();
+    walk(Path::new(root), |path, name| {
+        if is_video(name) {
+            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            found.push((path.to_string_lossy().into_owned(), name.to_string(), size));
+        }
+    });
+    found
+}
+
 pub fn count_videos(root: &Path) -> usize {
     let mut count = 0;
     walk(root, |_, name| {

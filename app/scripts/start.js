@@ -42,6 +42,7 @@
       key === "f11" ? "toggle_fullscreen"
       : key === "f5" || (ctrl && key === "r") ? "reload"
       : ctrl && key === "o" ? "choose_root"
+      : ctrl && key === "m" ? "menage"
       : ctrl && key === "q" ? "quit"
       : null;
     if (!action) return;

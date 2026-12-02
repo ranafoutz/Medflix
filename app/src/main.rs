@@ -3,6 +3,8 @@
 
 mod cloud;
 mod find;
+mod menage;
+mod names;
 mod paths;
 mod stats;
 
@@ -12,13 +14,18 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::webview::PageLoadEvent;
-use tauri::window::{Color, ProgressBarState, ProgressBarStatus};
-use tauri::{AppHandle, Manager, State, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::webview::{PageLoadEvent, WebviewBuilder};
+use tauri::window::{Color, ProgressBarState, ProgressBarStatus, WindowBuilder};
+use tauri::{
+    AppHandle, LogicalPosition, LogicalSize, Manager, State, Url, Webview, WebviewUrl,
+    WebviewWindowBuilder, Window, WindowEvent,
+};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
 const SITE: &str = "https://medflix.ranafoutz.workers.dev";
+/// Hauteur de la barre de titre noire (cachée en plein écran).
+const BAR: f64 = 32.0;
 
 /// Scripts ajoutés au site : démarrage, puis fiche allégée, barre étoilée et suivi du chargement.
 fn page_script() -> String {
@@ -43,8 +50,37 @@ struct Shared {
     report: Mutex<Option<Value>>,
 }
 
-fn window(app: &AppHandle) -> Option<WebviewWindow> {
-    app.get_webview_window("main")
+fn window(app: &AppHandle) -> Option<Window> {
+    app.get_window("main")
+}
+
+/// La page du site, sous la barre de titre.
+fn site(app: &AppHandle) -> Option<Webview> {
+    app.get_webview("site")
+}
+
+/// Place la barre noire et le site ; en plein écran, le site prend tout.
+fn layout(app: &AppHandle) {
+    let (Some(w), Some(page)) = (window(app), site(app)) else {
+        return;
+    };
+    let (Ok(scale), Ok(size)) = (w.scale_factor(), w.inner_size()) else {
+        return;
+    };
+    let size = size.to_logical::<f64>(scale);
+    let full = w.is_fullscreen().unwrap_or(false);
+    let top = if full { 0.0 } else { BAR };
+    if let Some(bar) = app.get_webview("bar") {
+        if full {
+            let _ = bar.hide();
+        } else {
+            let _ = bar.set_position(LogicalPosition::new(0.0, 0.0));
+            let _ = bar.set_size(LogicalSize::new(size.width, BAR));
+            let _ = bar.show();
+        }
+    }
+    let _ = page.set_position(LogicalPosition::new(0.0, top));
+    let _ = page.set_size(LogicalSize::new(size.width, (size.height - top).max(1.0)));
 }
 
 fn is_site(url: &Url) -> bool {
@@ -229,9 +265,47 @@ fn locate(
         return locate(app, &other, wanted, name, false);
     }
     let best = find::closest(&matches, wanted.unwrap_or(name));
-    if best.len() == 1 {
-        return best.into_iter().next();
+    let chosen = if best.len() == 1 {
+        best.into_iter().next()
+    } else {
+        pick_copy(app, root, best)
+    };
+    if let Some(file) = &chosen {
+        offer_trash(app, root, file, &matches);
     }
+    chosen
+}
+
+/// Plusieurs exemplaires de même nom : proposer de mettre les autres à la corbeille.
+fn offer_trash(app: &AppHandle, root: &str, kept: &str, matches: &[String]) {
+    for other in matches.iter().filter(|m| m.as_str() != kept) {
+        let size = |p: &str| {
+            std::fs::metadata(p)
+                .map(|m| m.len() / 1_048_576)
+                .unwrap_or(0)
+        };
+        let remove = ask(
+            app,
+            "Ce film existe en plusieurs exemplaires",
+            &format!(
+                "Exemplaire lu ({} Mo) :\n{}\n\nAutre exemplaire ({} Mo) :\n{}\n\nMettre l'autre exemplaire à la corbeille ? Il restera récupérable dans la corbeille de Windows.",
+                size(kept),
+                paths::relative(root, kept),
+                size(other),
+                paths::relative(root, other)
+            ),
+            "Mettre à la corbeille",
+            "Garder les deux",
+        );
+        if remove {
+            if let Err(e) = menage::to_trash(root, other) {
+                warn(app, "Impossible de mettre ce fichier à la corbeille", &e);
+            }
+        }
+    }
+}
+
+fn pick_copy(app: &AppHandle, root: &str, best: Vec<String>) -> Option<String> {
     // Plusieurs exemplaires : on les propose un par un.
     let choices: Vec<String> = best.into_iter().take(5).collect();
     for (i, m) in choices.iter().enumerate() {
@@ -261,9 +335,14 @@ fn locate(
 
 // ---------- Fenêtre : s'effacer pendant la lecture ----------
 
-fn set_fullscreen(w: &WebviewWindow, on: bool) {
-    let _ = w.set_fullscreen(on);
-    let _ = w.eval(format!("window.__medflixFs = {on};"));
+fn set_fullscreen(app: &AppHandle, on: bool) {
+    if let Some(w) = window(app) {
+        let _ = w.set_fullscreen(on);
+    }
+    if let Some(page) = site(app) {
+        let _ = page.eval(format!("window.__medflixFs = {on};"));
+    }
+    layout(app);
 }
 
 /// Medflix s'efface pour que le lecteur passe devant, même depuis le plein écran.
@@ -275,7 +354,7 @@ fn step_aside(app: &AppHandle) {
             .store(w.is_fullscreen().unwrap_or(false), Ordering::Relaxed);
     }
     if w.is_fullscreen().unwrap_or(false) {
-        set_fullscreen(&w, false);
+        set_fullscreen(app, false);
     }
     let _ = w.minimize();
 }
@@ -284,14 +363,14 @@ fn come_back(app: &AppHandle) {
     let Some(w) = window(app) else { return };
     let _ = w.unminimize();
     if app.state::<Shared>().was_fullscreen.load(Ordering::Relaxed) {
-        set_fullscreen(&w, true);
+        set_fullscreen(app, true);
     }
     let _ = w.set_focus();
 }
 
 fn in_page(app: &AppHandle, code: &str) {
-    if let Some(w) = window(app) {
-        let _ = w.eval(format!(
+    if let Some(page) = site(app) {
+        let _ = page.eval(format!(
             "window.__medflixMini && window.__medflixMini.{code};"
         ));
     }
@@ -371,7 +450,9 @@ fn download_with_progress(app: &AppHandle, file: &str) -> bool {
                     progress: None,
                 }
             });
-            let _ = w.eval(format!(
+        }
+        if let Some(page) = site(app) {
+            let _ = page.eval(format!(
                 "window.__medflixBridge && window.__medflixBridge.tick({target}, {view}, {name});",
                 name = Value::String(name.clone())
             ));
@@ -484,8 +565,20 @@ fn mini_report(shared: State<Shared>, report: Value) {
 fn window_action(app: AppHandle, action: String) {
     let Some(w) = window(&app) else { return };
     match action.as_str() {
-        "leave_fullscreen" => set_fullscreen(&w, false),
-        "toggle_fullscreen" => set_fullscreen(&w, !w.is_fullscreen().unwrap_or(false)),
+        "leave_fullscreen" => set_fullscreen(&app, false),
+        "toggle_fullscreen" => set_fullscreen(&app, !w.is_fullscreen().unwrap_or(false)),
+        "minimize" => {
+            let _ = w.minimize();
+        }
+        "maximize" => {
+            let _ = if w.is_maximized().unwrap_or(false) {
+                w.unmaximize()
+            } else {
+                w.maximize()
+            };
+        }
+        "close" => app.exit(0),
+        "menage" => open_menage(&app),
         "choose_root" => {
             std::thread::spawn(move || {
                 choose_root(&app);
@@ -494,6 +587,57 @@ fn window_action(app: AppHandle, action: String) {
         "quit" => app.exit(0),
         _ => {}
     }
+}
+
+/// Fenêtre Ménage : noms à nettoyer et doublons.
+fn open_menage(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("menage") {
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        return;
+    }
+    // Hors du plein écran, pour que la fenêtre Ménage passe devant.
+    if window(app)
+        .and_then(|w| w.is_fullscreen().ok())
+        .unwrap_or(false)
+    {
+        set_fullscreen(app, false);
+    }
+    let _ = WebviewWindowBuilder::new(app, "menage", WebviewUrl::App("menage.html".into()))
+        .title("Ménage du dossier — Medflix")
+        .inner_size(1000.0, 760.0)
+        .min_inner_size(640.0, 480.0)
+        .background_color(Color(10, 10, 12, 255))
+        .build();
+}
+
+#[tauri::command]
+async fn menage_scan(app: AppHandle) -> Result<menage::Report, String> {
+    let root = read_root(&app)
+        .filter(|r| find::is_folder(r))
+        .ok_or("Aucun dossier de films choisi (Ctrl+O dans Medflix).")?;
+    tauri::async_runtime::spawn_blocking(move || menage::scan(&root))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn menage_rename(
+    app: AppHandle,
+    items: Vec<menage::RenameItem>,
+) -> Result<Vec<menage::RenameResult>, String> {
+    let root = read_root(&app).ok_or("Aucun dossier de films choisi.")?;
+    tauri::async_runtime::spawn_blocking(move || menage::rename(&root, &items))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn menage_trash(app: AppHandle, path: String) -> Result<(), String> {
+    let root = read_root(&app).ok_or("Aucun dossier de films choisi.")?;
+    tauri::async_runtime::spawn_blocking(move || menage::to_trash(&root, &path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -517,28 +661,39 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             mini_report,
             window_action,
-            open_external
+            open_external,
+            menage_scan,
+            menage_rename,
+            menage_trash
         ])
         .setup(|app| {
             let handle = app.handle().clone();
-            let site: Url = SITE.parse().expect("adresse du site");
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(site))
+            let address: Url = SITE.parse().expect("adresse du site");
+            // Fenêtre sans cadre Windows : une barre noire (bar.html) au-dessus du site.
+            let win = WindowBuilder::new(app, "main")
                 .title("Medflix")
                 .inner_size(1280.0, 850.0)
                 // Sous 768 px le site passe en affichage téléphone, sans le bouton de lecture.
                 .min_inner_size(820.0, 600.0)
+                .decorations(false)
                 .fullscreen(true)
+                .background_color(Color(0, 0, 0, 255))
+                .build()?;
+            let size = win.inner_size()?.to_logical::<f64>(win.scale_factor()?);
+
+            let nav = handle.clone();
+            let page = WebviewBuilder::new("site", WebviewUrl::External(address))
                 .background_color(Color(0, 0, 0, 255))
                 .initialization_script(page_script())
                 .on_navigation(move |url| {
                     if url.scheme().eq_ignore_ascii_case("vlc") {
                         // Seule la page de Medflix peut demander une lecture.
-                        let from_site = window(&handle)
+                        let from_site = site(&nav)
                             .and_then(|w| w.url().ok())
                             .map(|u| is_site(&u))
                             .unwrap_or(false);
                         if from_site {
-                            let (app, link) = (handle.clone(), url.to_string());
+                            let (app, link) = (nav.clone(), url.to_string());
                             std::thread::spawn(move || play(&app, &link));
                         }
                         return false;
@@ -548,17 +703,37 @@ fn main() {
                     }
                     // Tout le reste s'ouvre dans le navigateur habituel.
                     if url.scheme() == "https" {
-                        let _ = handle.opener().open_url(url.as_str(), None::<&str>);
+                        let _ = nav.opener().open_url(url.as_str(), None::<&str>);
                     }
                     false
                 })
-                .on_page_load(|w, payload| {
+                .on_page_load(|page, payload| {
                     if payload.event() == PageLoadEvent::Finished {
-                        let fs = w.is_fullscreen().unwrap_or(false);
-                        let _ = w.eval(format!("window.__medflixFs = {fs};"));
+                        let full = page.window().is_fullscreen().unwrap_or(false);
+                        let _ = page.eval(format!("window.__medflixFs = {full};"));
                     }
-                })
-                .build()?;
+                });
+            win.add_child(
+                WebviewBuilder::new("bar", WebviewUrl::App("bar.html".into()))
+                    .background_color(Color(0, 0, 0, 255)),
+                LogicalPosition::new(0.0, 0.0),
+                LogicalSize::new(size.width, BAR),
+            )?;
+            win.add_child(
+                page,
+                LogicalPosition::new(0.0, 0.0),
+                LogicalSize::new(size.width, size.height),
+            )?;
+            layout(&handle);
+            let resized = handle.clone();
+            win.on_window_event(move |event| {
+                if matches!(
+                    event,
+                    WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+                ) {
+                    layout(&resized);
+                }
+            });
             Ok(())
         })
         .run(tauri::generate_context!())

@@ -17,6 +17,13 @@ Il remplace l'ancienne version Electron (0.14.0). L'installateur passe d'environ
 - **Profil** : l'écran « Qui regarde ? » s'affiche à chaque lancement (F5 garde le profil choisi).
 - **Liens externes** : ils s'ouvrent dans le navigateur habituel.
 - **Une seule fenêtre** : relancer Medflix ramène la fenêtre déjà ouverte.
+- **Barre de titre noire** : hors plein écran, une fine barre noire remplace celle de Windows
+  (déplacer la fenêtre, Ménage, réduire, agrandir, plein écran, fermer).
+- **Doublons à la lecture** : quand un film existe en plusieurs exemplaires, Medflix propose de mettre
+  l'autre exemplaire à la corbeille (récupérable).
+- **Ménage du dossier** (bouton « Ménage » ou Ctrl+M) : liste les noms de fichiers à nettoyer
+  (« The.Matrix.1999.1080p.x264.mkv » → « The Matrix (1999).mkv »), modifiables et à cocher, et les doublons
+  probables à mettre à la corbeille. Après un ménage, lancer « Scan » dans Medflix met la bibliothèque à jour.
 
 Le dossier des films choisi dans l'ancienne version est repris automatiquement.
 
@@ -28,6 +35,7 @@ Le dossier des films choisi dans l'ancienne version est repris automatiquement.
 | F11 | Plein écran / fenêtre |
 | F5 ou Ctrl+R | Recharger le site |
 | Ctrl+O | Choisir le dossier des films |
+| Ctrl+M | Ménage du dossier |
 | Ctrl+Q | Quitter |
 
 ## Fabrication
@@ -52,5 +60,8 @@ tauri build
 - `app/src/find.rs` : recherche d'un film par son nom.
 - `app/src/cloud.rs` : fichiers OneDrive.
 - `app/src/stats.rs` : débit et temps restant.
+- `app/src/names.rs` : nettoyage des noms de fichiers (tests compris).
+- `app/src/menage.rs` : fenêtre Ménage (renommage, corbeille).
+- `app/ui/` : barre de titre et fenêtre Ménage.
 - `app/scripts/` : ajouts au site (fiche allégée, barre étoilée, suivi du chargement, raccourcis).
 - `app/capabilities/site.json` : ce que le site a le droit de demander au logiciel.
