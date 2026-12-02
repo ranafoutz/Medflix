@@ -579,11 +579,6 @@ fn window_action(app: AppHandle, action: String) {
         }
         "close" => app.exit(0),
         "menage" => open_menage(&app),
-        "journal" => {
-            if let Some(file) = data_file(&app, "renommages.csv").filter(|f| f.exists()) {
-                let _ = app.opener().open_path(file.to_string_lossy(), None::<&str>);
-            }
-        }
         "choose_root" => {
             std::thread::spawn(move || {
                 choose_root(&app);
@@ -652,7 +647,6 @@ async fn menage_rename(
     .await
     .map_err(|e| e.to_string())?;
     if !done.is_empty() {
-        write_journal(&app, &done);
         let mut pending = read_pending(&app);
         pending.extend(done);
         write_pending(&app, &pending);
@@ -661,35 +655,12 @@ async fn menage_rename(
     Ok(results)
 }
 
-// ---------- Renommages : journal et mise à jour de la base du site ----------
+// ---------- Renommages : mise à jour de la base du site ----------
 
 fn data_file(app: &AppHandle, name: &str) -> Option<PathBuf> {
     let dir = app.path().app_config_dir().ok()?;
     let _ = std::fs::create_dir_all(&dir);
     Some(dir.join(name))
-}
-
-/// Journal lisible de tous les renommages (date ; dossier ; ancien nom ; nouveau nom).
-fn write_journal(app: &AppHandle, done: &[menage::Done]) {
-    use std::io::Write;
-    let Some(file) = data_file(app, "renommages.csv") else {
-        return;
-    };
-    let new = !file.exists();
-    let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&file)
-    else {
-        return;
-    };
-    if new {
-        let _ = writeln!(f, "\u{feff}date;dossier;ancien nom;nouveau nom");
-    }
-    let date = chrono::Local::now().format("%Y-%m-%d %H:%M");
-    for d in done {
-        let _ = writeln!(f, "{date};{};{};{}", d.dir, d.from, d.to);
-    }
 }
 
 /// Renommages pas encore transmis au site (site fermé, hors connexion…).
