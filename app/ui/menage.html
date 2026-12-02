@@ -51,6 +51,7 @@
 <main id="main"><p class="empty">Lecture du dossier des films, sous-dossiers compris…</p></main>
 <footer>
   <div class="msg" id="msg">Rien n'est modifié sans ton accord.</div>
+  <button class="act" id="journal" title="Liste de tous les renommages : date, dossier, ancien et nouveau nom">Journal</button>
   <button class="primary" id="apply" disabled>Renommer la sélection</button>
 </footer>
 <script>
@@ -63,12 +64,17 @@
   let changed = false;
 
   function message(text) { $("msg").textContent = text; }
+  // Réponse du site : les fiches ont pris les nouveaux noms (résumés, affiches, « déjà vu » conservés).
+  window.onSynced = (updated, sent) => {
+    message(`Bibliothèque à jour : ${updated} fiche${updated > 1 ? "s" : ""} renommée${updated > 1 ? "s" : ""}` +
+      (sent > updated ? ` (${sent - updated} fichier${sent - updated > 1 ? "s" : ""} pas encore dans la bibliothèque)` : "") + ". Tout le reste est conservé.");
+  };
 
   function renderNames() {
     const main = $("main");
     main.replaceChildren();
     const list = report.renames;
-    main.append(el("p", "note", "Noms proposés : années entre parenthèses, mots techniques retirés (1080p, x265, MULTi…), points remplacés par des espaces. Tu peux corriger un nom proposé en cliquant dessus. Les fichiers sont seulement renommés, jamais déplacés ni supprimés."));
+    main.append(el("p", "note", "Noms proposés : années entre parenthèses, mots techniques retirés (1080p, x265, MULTi…), points remplacés par des espaces. Tu peux corriger un nom proposé en cliquant dessus. Les fichiers sont seulement renommés, jamais déplacés ni supprimés. La bibliothèque est mise à jour aussitôt : résumés, affiches, listes et « déjà vu » sont conservés. Chaque renommage est noté dans un journal."));
     if (!list.length) { main.append(el("p", "empty", "Tous les noms sont déjà propres.")); $("apply").disabled = true; return; }
     const all = el("label", "all");
     const allBox = el("input"); allBox.type = "checkbox"; allBox.checked = true;
@@ -110,7 +116,7 @@
       }
       if (ok) changed = true;
       const failed = results.length - ok;
-      message(`${ok} fichier${ok > 1 ? "s" : ""} renommé${ok > 1 ? "s" : ""}` + (failed ? `, ${failed} refusé${failed > 1 ? "s" : ""} (voir en rouge)` : "") + ". Lance « Scan » dans Medflix pour mettre la bibliothèque à jour.");
+      message(`${ok} fichier${ok > 1 ? "s" : ""} renommé${ok > 1 ? "s" : ""}` + (failed ? `, ${failed} refusé${failed > 1 ? "s" : ""} (voir en rouge)` : "") + (ok ? ". Mise à jour de la bibliothèque…" : "."));
       update();
     };
   }
@@ -155,6 +161,7 @@
     $("tab-dups").textContent = `Doublons (${report.duplicates.filter((g) => g.length > 1).length})`;
     tab === "names" ? renderNames() : renderDups();
   }
+  $("journal").onclick = () => invoke("window_action", { action: "journal" }).catch(() => {});
   $("tab-names").onclick = () => { tab = "names"; render(); };
   $("tab-dups").onclick = () => { tab = "dups"; render(); };
 

@@ -42,6 +42,25 @@ pub struct RenameResult {
     pub error: Option<String>,
 }
 
+/// Lien « ancien nom → nouveau nom » transmis à la base du site.
+/// `dir` : dossier relatif au dossier des films, séparé par « / » et terminé par « / » (vide à la racine).
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct Done {
+    pub dir: String,
+    pub from: String,
+    pub to: String,
+}
+
+/// Dossier relatif d'un fichier, au format de la base du site.
+pub fn site_dir(root: &str, path: &str) -> String {
+    let folder = folder_of(root, path).replace('\\', "/");
+    if folder.is_empty() {
+        folder
+    } else {
+        format!("{folder}/")
+    }
+}
+
 fn folder_of(root: &str, path: &str) -> String {
     let rel = paths::relative(root, path);
     match rel.rsplit_once(['\\', '/']) {
@@ -177,19 +196,63 @@ mod tests {
         let report = scan(&root);
         assert_eq!(report.total, 2);
         assert_eq!(report.duplicates.len(), 1);
-        let item = report.renames.iter().find(|r| r.from.starts_with("The.Matrix")).unwrap();
+        let item = report
+            .renames
+            .iter()
+            .find(|r| r.from.starts_with("The.Matrix"))
+            .unwrap();
         assert_eq!(item.to, "The Matrix (1999).mkv");
 
-        let results = rename(&root, &[RenameItem { path: item.path.clone(), to: item.to.clone() }]);
+        let results = rename(
+            &root,
+            &[RenameItem {
+                path: item.path.clone(),
+                to: item.to.clone(),
+            }],
+        );
         assert!(results[0].ok, "{:?}", results[0].error);
         assert!(sub.join("The Matrix (1999).mkv").exists());
 
         // Refus : extension changée, sortie du dossier, fichier hors dossier.
-        let moved = sub.join("The Matrix (1999).mkv").to_string_lossy().into_owned();
-        assert!(!rename(&root, &[RenameItem { path: moved.clone(), to: "x.exe".into() }])[0].ok);
-        assert!(!rename(&root, &[RenameItem { path: moved.clone(), to: "..\\x.mkv".into() }])[0].ok);
+        let moved = sub
+            .join("The Matrix (1999).mkv")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            !rename(
+                &root,
+                &[RenameItem {
+                    path: moved.clone(),
+                    to: "x.exe".into()
+                }]
+            )[0]
+            .ok
+        );
+        assert!(
+            !rename(
+                &root,
+                &[RenameItem {
+                    path: moved.clone(),
+                    to: "..\\x.mkv".into()
+                }]
+            )[0]
+            .ok
+        );
         assert!(to_trash(&root, "C:\\Windows\\notepad.exe").is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod dossier {
+    #[test]
+    fn dossier_au_format_du_site() {
+        let root = "C:\\Films";
+        assert_eq!(
+            super::site_dir(root, "C:\\Films\\[ SERIES ]\\Silo\\a.mkv"),
+            "[ SERIES ]/Silo/"
+        );
+        assert_eq!(super::site_dir(root, "C:\\Films\\a.mkv"), "");
     }
 }

@@ -579,6 +579,11 @@ fn window_action(app: AppHandle, action: String) {
         }
         "close" => app.exit(0),
         "menage" => open_menage(&app),
+        "journal" => {
+            if let Some(file) = data_file(&app, "renommages.csv").filter(|f| f.exists()) {
+                let _ = app.opener().open_path(file.to_string_lossy(), None::<&str>);
+            }
+        }
         "choose_root" => {
             std::thread::spawn(move || {
                 choose_root(&app);
@@ -627,9 +632,119 @@ async fn menage_rename(
     items: Vec<menage::RenameItem>,
 ) -> Result<Vec<menage::RenameResult>, String> {
     let root = read_root(&app).ok_or("Aucun dossier de films choisi.")?;
-    tauri::async_runtime::spawn_blocking(move || menage::rename(&root, &items))
-        .await
-        .map_err(|e| e.to_string())
+    let (results, done) = tauri::async_runtime::spawn_blocking(move || {
+        let results = menage::rename(&root, &items);
+        let done: Vec<menage::Done> = results
+            .iter()
+            .zip(&items)
+            .filter(|(r, _)| r.ok)
+            .map(|(_, item)| menage::Done {
+                dir: menage::site_dir(&root, &item.path),
+                from: std::path::Path::new(&item.path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                to: item.to.clone(),
+            })
+            .collect();
+        (results, done)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if !done.is_empty() {
+        write_journal(&app, &done);
+        let mut pending = read_pending(&app);
+        pending.extend(done);
+        write_pending(&app, &pending);
+        sync_pending(&app);
+    }
+    Ok(results)
+}
+
+// ---------- Renommages : journal et mise à jour de la base du site ----------
+
+fn data_file(app: &AppHandle, name: &str) -> Option<PathBuf> {
+    let dir = app.path().app_config_dir().ok()?;
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir.join(name))
+}
+
+/// Journal lisible de tous les renommages (date ; dossier ; ancien nom ; nouveau nom).
+fn write_journal(app: &AppHandle, done: &[menage::Done]) {
+    use std::io::Write;
+    let Some(file) = data_file(app, "renommages.csv") else {
+        return;
+    };
+    let new = !file.exists();
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+    else {
+        return;
+    };
+    if new {
+        let _ = writeln!(f, "\u{feff}date;dossier;ancien nom;nouveau nom");
+    }
+    let date = chrono::Local::now().format("%Y-%m-%d %H:%M");
+    for d in done {
+        let _ = writeln!(f, "{date};{};{};{}", d.dir, d.from, d.to);
+    }
+}
+
+/// Renommages pas encore transmis au site (site fermé, hors connexion…).
+fn read_pending(app: &AppHandle) -> Vec<menage::Done> {
+    data_file(app, "renommages-a-envoyer.json")
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn write_pending(app: &AppHandle, pending: &[menage::Done]) {
+    if let Some(file) = data_file(app, "renommages-a-envoyer.json") {
+        let _ = std::fs::write(
+            file,
+            serde_json::to_string(pending).unwrap_or_else(|_| "[]".into()),
+        );
+    }
+}
+
+/// Demande au site d'appliquer les renommages en attente ; il répond par `renames_synced`.
+fn sync_pending(app: &AppHandle) {
+    let pending = read_pending(app);
+    if pending.is_empty() {
+        return;
+    }
+    let Some(page) = site(app) else { return };
+    if !page.url().map(|u| is_site(&u)).unwrap_or(false) {
+        return;
+    }
+    let list = serde_json::to_string(&pending).unwrap_or_else(|_| "[]".into());
+    let _ = page.eval(format!(
+        "window.medflixDesktop && window.medflixDesktop.applyRenames({list})\
+         .then((r) => window.__TAURI_INTERNALS__.invoke('renames_synced', {{ result: r }}))\
+         .catch(() => {{}});"
+    ));
+}
+
+#[tauri::command]
+fn renames_synced(app: AppHandle, result: Value) {
+    let processed: Vec<menage::Done> = result
+        .get("results")
+        .and_then(|r| serde_json::from_value(r.clone()).ok())
+        .unwrap_or_default();
+    let updated = result.get("updated").and_then(Value::as_u64).unwrap_or(0);
+    let pending: Vec<menage::Done> = read_pending(&app)
+        .into_iter()
+        .filter(|p| !processed.contains(p))
+        .collect();
+    write_pending(&app, &pending);
+    if let Some(w) = app.get_webview_window("menage") {
+        let _ = w.eval(format!(
+            "window.onSynced && window.onSynced({updated}, {});",
+            processed.len()
+        ));
+    }
 }
 
 #[tauri::command]
@@ -664,7 +779,8 @@ fn main() {
             open_external,
             menage_scan,
             menage_rename,
-            menage_trash
+            menage_trash,
+            renames_synced
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -711,6 +827,12 @@ fn main() {
                     if payload.event() == PageLoadEvent::Finished {
                         let full = page.window().is_fullscreen().unwrap_or(false);
                         let _ = page.eval(format!("window.__medflixFs = {full};"));
+                        // Renommages faits pendant que le site n'était pas joignable.
+                        let app = page.app_handle().clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_secs(3));
+                            sync_pending(&app);
+                        });
                     }
                 });
             win.add_child(

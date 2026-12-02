@@ -23,7 +23,9 @@ Il remplace l'ancienne version Electron (0.14.0). L'installateur passe d'environ
   l'autre exemplaire à la corbeille (récupérable).
 - **Ménage du dossier** (bouton « Ménage » ou Ctrl+M) : liste les noms de fichiers à nettoyer
   (« The.Matrix.1999.1080p.x264.mkv » → « The Matrix (1999).mkv »), modifiables et à cocher, et les doublons
-  probables à mettre à la corbeille. Après un ménage, lancer « Scan » dans Medflix met la bibliothèque à jour.
+  probables à mettre à la corbeille. Chaque renommage met aussitôt à jour la fiche du site (résumé, affiche,
+  listes, « déjà vu » conservés), sans rescanner. Si le site n'est pas joignable, la mise à jour est faite au
+  prochain lancement. Tous les renommages sont notés dans un journal (`renommages.csv`, bouton « Journal »).
 
 Le dossier des films choisi dans l'ancienne version est repris automatiquement.
 
