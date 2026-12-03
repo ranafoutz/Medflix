@@ -30,13 +30,39 @@ const BAR: f64 = 32.0;
 /// Scripts ajoutés au site : démarrage, puis fiche allégée, barre étoilée et suivi du chargement.
 fn page_script() -> String {
     format!(
-        "{start}\n;(() => {{\n  if (window.location.origin !== {site:?}) return;\n  const run = () => {{\n{inject}\n;\n{sky}\n;\n{mini}\n  }};\n  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run, {{ once: true }});\n  else run();\n}})();",
+        "if (window.location.origin === {site:?}) window.__medflixPc = {{ name: {pc} }};\n{start}\n;(() => {{\n  if (window.location.origin !== {site:?}) return;\n  const run = () => {{\n{inject}\n;\n{sky}\n;\n{mini}\n  }};\n  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run, {{ once: true }});\n  else run();\n}})();",
+        pc = js_string(&pc_name()),
         start = include_str!("../scripts/start.js"),
         site = SITE,
         inject = include_str!("../scripts/inject.js"),
         sky = include_str!("../scripts/sky.js"),
         mini = include_str!("../scripts/mini.js"),
     )
+}
+
+/// Nom Windows du PC (ex. « MT-PC »), montré sur la télécommande du téléphone.
+fn pc_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .map(|n| n.trim().to_string())
+        .ok()
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "PC".to_string())
+}
+
+/// Texte JavaScript entre guillemets, caractères spéciaux échappés.
+fn js_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 || c == '<' || c == '>' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// État partagé du logiciel.
