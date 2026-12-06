@@ -551,7 +551,39 @@ fn report_play(app: &AppHandle, result: Result<(), &str>) {
     }
 }
 
+/// Langue et sous-titres demandés par le site, ajoutés en fin de lien :
+/// « #audio=fr&subs=off ». Renvoie le lien sans ce morceau et les options VLC.
+fn track_options(url: &str) -> (&str, Vec<String>) {
+    let Some((link, extra)) = url.split_once('#') else {
+        return (url, Vec::new());
+    };
+    let codes = |lang: &str| match lang {
+        "fr" => Some("fr,fre,fra"),
+        "en" => Some("en,eng"),
+        _ => None,
+    };
+    let mut args = Vec::new();
+    for pair in extra.split('&') {
+        match pair.split_once('=') {
+            Some(("audio", lang)) => {
+                if let Some(c) = codes(lang) {
+                    args.push(format!("--audio-language={c}"));
+                }
+            }
+            Some(("subs", "off")) => args.push("--no-spu".to_string()),
+            Some(("subs", lang)) => {
+                if let Some(c) = codes(lang) {
+                    args.push(format!("--sub-language={c}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    (link, args)
+}
+
 fn play_inner(app: &AppHandle, url: &str) -> Result<(), &'static str> {
+    let (url, tracks) = track_options(url);
     let wanted = paths::parse_vlc_url(url);
     let name = match &wanted {
         Some(w) => w.rsplit('\\').next().map(str::to_string),
@@ -577,12 +609,9 @@ fn play_inner(app: &AppHandle, url: &str) -> Result<(), &'static str> {
     };
     // Instance dédiée : sa fermeture signale la fin de la lecture.
     match Command::new(vlc)
-        .args([
-            "--no-one-instance",
-            "--fullscreen",
-            "--play-and-exit",
-            &file,
-        ])
+        .args(["--no-one-instance", "--fullscreen", "--play-and-exit"])
+        .args(&tracks)
+        .arg(&file)
         .spawn()
     {
         Ok(mut child) => {
