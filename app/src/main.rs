@@ -6,6 +6,7 @@ mod find;
 mod menage;
 mod names;
 mod paths;
+mod tracks;
 mod stats;
 
 use serde_json::{json, Value};
@@ -552,26 +553,67 @@ fn report_play(app: &AppHandle, result: Result<(), &str>) {
 }
 
 /// Langue et sous-titres demandés par le site, ajoutés en fin de lien :
-/// « #audio=fr&subs=off ». Renvoie le lien sans ce morceau et les options VLC.
-fn track_options(url: &str) -> (&str, Vec<String>) {
-    let Some((link, extra)) = url.split_once('#') else {
-        return (url, Vec::new());
-    };
+/// « #a=1&s=0 » (rang des pistes), « s=off », « sx=0 » (sous-titre à côté du film),
+/// ou par langue quand les pistes sont inconnues : « al=fr&sl=off ».
+/// Renvoie le lien sans ce morceau et les choix lus.
+fn track_choice(url: &str) -> (&str, Vec<(String, String)>) {
+    match url.split_once('#') {
+        Some((link, extra)) => (
+            link,
+            extra
+                .split('&')
+                .filter_map(|p| p.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        ),
+        None => (url, Vec::new()),
+    }
+}
+
+/// Options VLC pour ces choix, une fois le fichier trouvé.
+fn track_args(file: &str, choice: &[(String, String)]) -> Vec<String> {
     let codes = |lang: &str| match lang {
         "fr" => Some("fr,fre,fra"),
         "en" => Some("en,eng"),
         _ => None,
     };
+    let num = |v: &str| v.parse::<usize>().ok().filter(|n| *n < 100);
     let mut args = Vec::new();
-    for pair in extra.split('&') {
-        match pair.split_once('=') {
-            Some(("audio", lang)) => {
+    let mut sub_chosen = false;
+    for (k, v) in choice {
+        match (k.as_str(), v.as_str()) {
+            ("a", n) => {
+                if let Some(n) = num(n) {
+                    args.push(format!("--audio-track={n}"));
+                }
+            }
+            ("s", "off") | ("sl", "off") => {
+                args.push("--no-spu".into());
+                sub_chosen = true;
+            }
+            ("s", n) => {
+                if let Some(n) = num(n) {
+                    args.push(format!("--sub-track={n}"));
+                    sub_chosen = true;
+                }
+            }
+            ("sx", n) => {
+                let external = tracks::external_subs(file);
+                let path = num(n)
+                    .and_then(|n| external.get(n))
+                    .and_then(|t| t.file.as_ref())
+                    .and_then(|name| Some(std::path::Path::new(file).parent()?.join(name)));
+                if let Some(path) = path {
+                    args.push(format!("--sub-file={}", path.display()));
+                    sub_chosen = true;
+                }
+            }
+            ("al", lang) => {
                 if let Some(c) = codes(lang) {
                     args.push(format!("--audio-language={c}"));
                 }
             }
-            Some(("subs", "off")) => args.push("--no-spu".to_string()),
-            Some(("subs", lang)) => {
+            ("sl", lang) => {
                 if let Some(c) = codes(lang) {
                     args.push(format!("--sub-language={c}"));
                 }
@@ -579,11 +621,15 @@ fn track_options(url: &str) -> (&str, Vec<String>) {
             _ => {}
         }
     }
-    (link, args)
+    // Choix précis : les sous-titres trouvés tout seuls à côté du film ne décalent pas les rangs.
+    if sub_chosen {
+        args.push("--no-sub-autodetect-file".into());
+    }
+    args
 }
 
 fn play_inner(app: &AppHandle, url: &str) -> Result<(), &'static str> {
-    let (url, tracks) = track_options(url);
+    let (url, choice) = track_choice(url);
     let wanted = paths::parse_vlc_url(url);
     let name = match &wanted {
         Some(w) => w.rsplit('\\').next().map(str::to_string),
@@ -610,7 +656,7 @@ fn play_inner(app: &AppHandle, url: &str) -> Result<(), &'static str> {
     // Instance dédiée : sa fermeture signale la fin de la lecture.
     match Command::new(vlc)
         .args(["--no-one-instance", "--fullscreen", "--play-and-exit"])
-        .args(&tracks)
+        .args(track_args(&file, &choice))
         .arg(&file)
         .spawn()
     {
@@ -640,6 +686,43 @@ fn mini_report(shared: State<Shared>, report: Value) {
     if !report.is_null() {
         *shared.report.lock().unwrap() = Some(report);
     }
+}
+
+/// Pistes audio et sous-titres d'un film, sans rien demander ni télécharger.
+#[tauri::command]
+async fn media_tracks(app: AppHandle, url: String) -> tracks::Info {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (url, _) = track_choice(&url);
+        let Some(root) = read_root(&app) else {
+            return tracks::Info::with_status("missing");
+        };
+        let wanted = paths::parse_vlc_url(url);
+        let name = match &wanted {
+            Some(w) => w.rsplit('\\').next().map(str::to_string),
+            None => paths::file_name_from_vlc_url(url),
+        };
+        let file = wanted
+            .filter(|w| paths::is_allowed(&root, w) && std::path::Path::new(w).exists())
+            .or_else(|| {
+                let name = name.filter(|n| paths::is_allowed_name(&root, n))?;
+                let matches: Vec<String> = find::find_by_name(&root, &name)
+                    .into_iter()
+                    .filter(|m| paths::is_allowed(&root, m))
+                    .collect();
+                find::closest(&matches, &name).into_iter().next()
+            });
+        match file {
+            None => tracks::Info::with_status("missing"),
+            Some(f) if cloud::is_online_only(&f) => {
+                let mut info = tracks::Info::with_status("cloud");
+                info.external = tracks::external_subs(&f);
+                info
+            }
+            Some(f) => tracks::read(&f),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| tracks::Info::with_status("unknown"))
 }
 
 #[tauri::command]
@@ -852,6 +935,7 @@ fn main() {
         .manage(Shared::default())
         .invoke_handler(tauri::generate_handler![
             mini_report,
+            media_tracks,
             window_action,
             open_external,
             menage_scan,
