@@ -25,6 +25,10 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
 const SITE: &str = "https://medflix.ranafoutz.workers.dev";
+/// Options du moteur WebView2, identiques pour toutes les fenêtres (sinon la seconde
+/// ne s'ouvre pas) : celles de Tauri par défaut, plus la lecture automatique avec le
+/// son (bande-annonce lancée depuis la télécommande, sans clic sur le PC).
+const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required";
 /// Hauteur de la barre de titre noire (cachée en plein écran).
 const BAR: f64 = 32.0;
 
@@ -772,6 +776,7 @@ fn open_menage(app: &AppHandle) {
         .inner_size(1000.0, 760.0)
         .min_inner_size(640.0, 480.0)
         .background_color(Color(10, 10, 12, 255))
+        .additional_browser_args(BROWSER_ARGS)
         .build();
 }
 
@@ -962,6 +967,7 @@ fn main() {
             let nav = handle.clone();
             let page = WebviewBuilder::new("site", WebviewUrl::External(address))
                 .background_color(Color(0, 0, 0, 255))
+                .additional_browser_args(BROWSER_ARGS)
                 .initialization_script(page_script())
                 .on_navigation(move |url| {
                     if url.scheme().eq_ignore_ascii_case("vlc") {
@@ -999,7 +1005,8 @@ fn main() {
                 });
             win.add_child(
                 WebviewBuilder::new("bar", WebviewUrl::App("bar.html".into()))
-                    .background_color(Color(0, 0, 0, 255)),
+                    .background_color(Color(0, 0, 0, 255))
+                    .additional_browser_args(BROWSER_ARGS),
                 LogicalPosition::new(0.0, 0.0),
                 LogicalSize::new(size.width, BAR),
             )?;

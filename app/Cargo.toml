@@ -1,6 +1,6 @@
 [package]
 name = "medflix"
-version = "0.21.0"
+version = "0.22.0"
 description = "Medflix sur le bureau : affiche le site et ouvre les films dans VLC"
 authors = ["Mederic"]
 edition = "2021"
