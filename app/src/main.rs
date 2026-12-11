@@ -965,6 +965,7 @@ fn main() {
             let size = win.inner_size()?.to_logical::<f64>(win.scale_factor()?);
 
             let nav = handle.clone();
+            let popup = handle.clone();
             let page = WebviewBuilder::new("site", WebviewUrl::External(address))
                 .background_color(Color(0, 0, 0, 255))
                 .additional_browser_args(BROWSER_ARGS)
@@ -990,6 +991,14 @@ fn main() {
                         let _ = nav.opener().open_url(url.as_str(), None::<&str>);
                     }
                     false
+                })
+                // Liens « nouvel onglet » (souhaits, OneDrive…) : WebView2 les ignorait.
+                // On les ouvre dans le navigateur habituel.
+                .on_new_window(move |url, _features| {
+                    if matches!(url.scheme(), "https" | "http") {
+                        let _ = popup.opener().open_url(url.as_str(), None::<&str>);
+                    }
+                    tauri::webview::NewWindowResponse::Deny
                 })
                 .on_page_load(|page, payload| {
                     if payload.event() == PageLoadEvent::Finished {
