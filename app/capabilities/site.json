@@ -1,10 +1,24 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "site",
-  "description": "Le site Medflix peut parler au logiciel : suivi du chargement, raccourcis clavier, liens externes.",
-  "windows": ["main"],
+  "description": "Le site Medflix peut parler au logiciel : suivi du chargement, pistes des films, raccourcis clavier, liens externes, ménage du dossier.",
+  "windows": [
+    "main"
+  ],
   "remote": {
-    "urls": ["https://medflix.ranafoutz.workers.dev/*"]
+    "urls": [
+      "https://medflix.ranafoutz.workers.dev/*"
+    ]
   },
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:default",
+    "allow-mini-report",
+    "allow-media-tracks",
+    "allow-window-action",
+    "allow-open-external",
+    "allow-menage-scan",
+    "allow-menage-rename",
+    "allow-menage-trash",
+    "allow-renames-synced"
+  ]
 }

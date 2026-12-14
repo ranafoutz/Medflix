@@ -52,6 +52,8 @@
     event.preventDefault();
     event.stopImmediatePropagation();
     if (action === "reload") window.location.reload();
+    // Ménage : fenêtre du site, ouverte directement.
+    else if (action === "menage") window.dispatchEvent(new Event("medflix:menage"));
     else call("window_action", { action });
   }, true);
 
