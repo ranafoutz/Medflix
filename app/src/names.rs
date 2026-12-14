@@ -135,6 +135,77 @@ fn split_ext(name: &str) -> (&str, &str) {
     }
 }
 
+/// Retire une numérotation de collection en tête : « N° 015 - », « Nº015 - », « 07. », « 12 - ».
+/// Rendu tel quel s'il n'y en a pas.
+fn strip_numbering<'a>(tokens: &'a [&'a str]) -> &'a [&'a str] {
+    let digits = |t: &str| {
+        let t = t.trim_end_matches(['.', '-', '–']);
+        !t.is_empty() && t.len() <= 4 && t.chars().all(|c| c.is_ascii_digit())
+    };
+    let mut i = 0;
+    let first = tokens.first().map(|t| t.to_lowercase()).unwrap_or_default();
+    if let Some(rest) = ["n°", "nº", "no.", "no", "n"].iter().find_map(|p| first.strip_prefix(p)) {
+        if !rest.is_empty() && digits(rest) {
+            i = 1; // « N°015 »
+        } else if rest.is_empty() && tokens.get(1).is_some_and(|t| digits(t)) {
+            i = 2; // « N° 015 »
+        }
+    } else if tokens.first().is_some_and(|t| digits(t)) {
+        i = 1; // « 07 »
+    }
+    if i == 0 {
+        return tokens;
+    }
+    if tokens.get(i).is_some_and(|t| matches!(*t, "-" | "–" | ".")) {
+        i += 1;
+    }
+    &tokens[i..]
+}
+
+/// Titre placé après l'année : « Walt Disney - Le Livre de la Jungle (Collector) 2007 »
+/// → « Le Livre de la Jungle ». Le premier segment (le studio) saute s'il y en a plusieurs ;
+/// les précisions entre parenthèses aussi, avec l'année d'édition qui les suit.
+fn title_after_year(after: &[&str]) -> Option<Vec<String>> {
+    let mut segments: Vec<Vec<&str>> = vec![Vec::new()];
+    for t in after {
+        if matches!(*t, "-" | "–") {
+            segments.push(Vec::new());
+        } else {
+            segments.last_mut()?.push(t);
+        }
+    }
+    segments.retain(|s| !s.is_empty());
+    if segments.len() > 1 {
+        segments.remove(0);
+    }
+    let mut words: Vec<String> = Vec::new();
+    let mut in_paren = false;
+    let mut after_paren = false;
+    for (n, seg) in segments.iter().enumerate() {
+        if n > 0 {
+            words.push("-".into());
+        }
+        for t in seg {
+            if in_paren || t.starts_with('(') {
+                in_paren = !t.ends_with(')');
+                after_paren = true;
+                continue;
+            }
+            // Année d'édition après « (Collector) » : pas celle du film.
+            if after_paren && year_of(t).is_some() {
+                continue;
+            }
+            after_paren = false;
+            words.push(t.to_string());
+        }
+    }
+    while words.last().is_some_and(|w| w == "-") {
+        words.pop();
+    }
+    let letters = words.iter().flat_map(|w| w.chars()).filter(|c| c.is_alphanumeric()).count();
+    (letters >= 2).then_some(words)
+}
+
 /// Nom proposé pour un fichier, ou None s'il est déjà propre.
 pub fn clean_file_name(name: &str) -> Option<String> {
     let (stem, ext) = split_ext(name);
@@ -169,14 +240,23 @@ pub fn clean_file_name(name: &str) -> Option<String> {
         match found {
             Some(i) => {
                 year = year_of(kept[i]);
-                (words(&kept[..i]), Vec::new())
+                // « N° 015 - 1951 Walt Disney - Alice au pays des merveilles » : rien d'autre
+                // qu'un numéro avant l'année, le titre est après.
+                let after = strip_numbering(&kept[..i])
+                    .is_empty()
+                    .then(|| title_after_year(&kept[i + 1..]))
+                    .flatten();
+                (after.unwrap_or_else(|| words(&kept[..i])), Vec::new())
             }
             None => {
-                // Année entre parenthèses après les mots techniques : « Film [FR-EN] (2023) ».
-                year = tokens[cut..]
+                // Année après les mots techniques : « Film [FR-EN] (2023) »,
+                // « Twelve Monkeys [1080p] MULTi 1995 BluRay » (entre parenthèses d'abord).
+                let tail = &tokens[cut..];
+                year = tail
                     .iter()
                     .filter(|t| t.starts_with('('))
-                    .find_map(|t| year_of(t));
+                    .find_map(|t| year_of(t))
+                    .or_else(|| tail.iter().find_map(|t| year_of(t)));
                 (words(kept), Vec::new())
             }
         }
@@ -257,6 +337,28 @@ mod tests {
             c("Les Gardiens de la Galaxie vol.3 [FR-EN] (2023).mkv"),
             "Les Gardiens de la Galaxie vol.3 (2023).mkv"
         );
+    }
+
+    #[test]
+    fn collections_numerotees() {
+        assert_eq!(
+            c("N° 015 - 1951 Walt Disney - Alice Au Pays Des Merveilles.avi"),
+            "Alice Au Pays Des Merveilles (1951).avi"
+        );
+        assert_eq!(
+            c("N° 022 - 1967 Walt Disney - Le Livre de la Jungle (Collector) 2007.avi"),
+            "Le Livre de la Jungle (1967).avi"
+        );
+        assert_eq!(c("N° 094 - 2008 Walt Disney - Wall-E.avi"), "Wall-E (2008).avi");
+        assert_eq!(c("Nº020 - 1963 - Merlin L'Enchanteur.avi"), "Merlin L'Enchanteur (1963).avi");
+        assert_eq!(c("07 - 1999 Fantasia 2000.avi"), "Fantasia 2000 (1999).avi");
+        assert_eq!(
+            c("Twelve Monkeys [1080p] MULTi 1995 BluRay x264-Pop (L'armée Des 12 Singes) .mkv"),
+            "Twelve Monkeys (1995).mkv"
+        );
+        // Un vrai titre avant l'année ne bouge pas.
+        assert_eq!(c("Up.2009.1080p.mkv"), "Up (2009).mkv");
+        assert_eq!(c("No.Other.Choice.2025.MULTi.1080p.mkv"), "No Other Choice (2025).mkv");
     }
 
     #[test]
