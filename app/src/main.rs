@@ -746,7 +746,19 @@ fn window_action(app: AppHandle, action: String) {
             };
         }
         "close" => app.exit(0),
-        "menage" => open_menage(&app),
+        "menage" => {
+            // Le Ménage s'affiche dans le site, en fenêtre modale comme le suivi de
+            // téléchargement. À défaut (site pas chargé), fenêtre à part, créée hors
+            // du fil principal (sinon blocage possible sous Windows).
+            let shown = site(&app)
+                .filter(|p| p.url().map(|u| is_site(&u)).unwrap_or(false))
+                .map(|p| p.eval("window.dispatchEvent(new Event('medflix:menage'))").is_ok())
+                .unwrap_or(false);
+            if !shown {
+                let app = app.clone();
+                std::thread::spawn(move || open_menage(&app));
+            }
+        }
         "choose_root" => {
             std::thread::spawn(move || {
                 choose_root(&app);
