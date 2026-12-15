@@ -3,7 +3,7 @@
 
 use crate::{find, names, paths};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 #[derive(Serialize)]
@@ -14,7 +14,7 @@ pub struct Rename {
     pub to: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct Copy {
     pub path: String,
     pub rel: String,
@@ -99,15 +99,44 @@ pub fn scan(root: &str) -> Report {
             .cmp(&(b.folder.to_lowercase(), b.from.to_lowercase()))
     });
 
-    let mut groups: BTreeMap<String, Vec<Copy>> = BTreeMap::new();
+    // Doublons, tous dossiers confondus : même titre (accents, ponctuation et
+    // mots techniques ignorés). Une copie sans année rejoint celles qui en ont une,
+    // sauf si plusieurs années existent (remakes : là, seules les mêmes années).
+    let mut by_title: BTreeMap<String, Vec<(Option<u32>, Copy)>> = BTreeMap::new();
     for (path, name, size) in &videos {
-        groups.entry(names::same_key(name)).or_default().push(Copy {
-            path: path.clone(),
-            rel: paths::relative(root, path),
-            size: *size,
-        });
+        let (title, year) = names::dup_key(name);
+        if title.is_empty() {
+            continue;
+        }
+        by_title.entry(title).or_default().push((
+            year,
+            Copy {
+                path: path.clone(),
+                rel: paths::relative(root, path),
+                size: *size,
+            },
+        ));
     }
-    let duplicates = groups.into_values().filter(|g| g.len() > 1).collect();
+    let mut duplicates: Vec<Vec<Copy>> = Vec::new();
+    for items in by_title.into_values() {
+        let years: BTreeSet<u32> = items.iter().filter_map(|(y, _)| *y).collect();
+        if years.len() <= 1 {
+            if items.len() > 1 {
+                duplicates.push(items.into_iter().map(|(_, c)| c).collect());
+            }
+            continue;
+        }
+        for y in years {
+            let same: Vec<Copy> = items
+                .iter()
+                .filter(|(iy, _)| *iy == Some(y))
+                .map(|(_, c)| c.clone())
+                .collect();
+            if same.len() > 1 {
+                duplicates.push(same);
+            }
+        }
+    }
     Report {
         root: root.to_string(),
         total: videos.len(),

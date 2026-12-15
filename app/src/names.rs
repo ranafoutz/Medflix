@@ -301,11 +301,32 @@ pub fn clean_file_name(name: &str) -> Option<String> {
     (!forbidden && out != name).then_some(out)
 }
 
-/// Clé de comparaison : deux fichiers de même clé sont probablement le même film ou épisode.
-pub fn same_key(name: &str) -> String {
+/// Clé de doublon plus souple : titre sans accents ni ponctuation, année à part
+/// (« Palm Springs » et « Palm Springs (2020) » se retrouvent ; deux années
+/// différentes, ce sont deux films). Pour un épisode, la clé s'arrête au S01E01.
+pub fn dup_key(name: &str) -> (String, Option<u32>) {
     let cleaned = clean_file_name(name).unwrap_or_else(|| name.to_string());
     let (stem, _) = split_ext(&cleaned);
-    stem.nfc().collect::<String>().to_lowercase()
+    let (title, year) = match stem.rsplit_once(" (") {
+        Some((t, rest)) if rest.len() == 5 && rest.ends_with(')') => match year_of(&rest[..4]) {
+            Some(y) => (t, Some(y)),
+            None => (stem, None),
+        },
+        _ => (stem, None),
+    };
+    let folded: String = title
+        .nfd()
+        .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
+        .collect::<String>()
+        .to_lowercase();
+    let mut words: Vec<&str> = folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if let Some(i) = words.iter().position(|w| episode_of(w).is_some()) {
+        words.truncate(i + 1);
+    }
+    (words.join(" "), year)
 }
 
 #[cfg(test)]
@@ -399,14 +420,23 @@ mod tests {
     }
 
     #[test]
+    fn doublons_souples() {
+        let k = |n: &str| dup_key(n);
+        assert_eq!(k("Palm Springs.mkv").0, k("Palm Springs (2020).mkv").0);
+        assert_eq!(k("Palm Springs (2020).mkv"), k("Palm.Springs.2020.MULTi.VFF.1080p.x264-JiHEFF.mkv"));
+        assert_eq!(k("Les Bronzés (1978).mkv"), k("Les.Bronzes.1978.1080p.mkv"));
+        assert_eq!(k("Kaamelott S01E001 Heat.mkv").0, k("Kaamelott.S01E001.mkv").0);
+        assert_ne!(k("Kaamelott S01E001.mkv").0, k("Kaamelott S01E002.mkv").0);
+        assert_eq!(k("Dracula (1931).mkv").0, k("Dracula (1992).mkv").0);
+        assert_ne!(k("Dracula (1931).mkv").1, k("Dracula (1992).mkv").1);
+    }
+
+    #[test]
     fn doublons() {
         assert_eq!(
-            same_key("The.Matrix.1999.1080p.mkv"),
-            same_key("The Matrix (1999).mp4")
+            dup_key("The.Matrix.1999.1080p.mkv"),
+            dup_key("The Matrix (1999).mp4")
         );
-        assert_ne!(
-            same_key("Dracula (1931).mkv"),
-            same_key("Dracula (1992).mkv")
-        );
+        assert_ne!(dup_key("Dracula (1931).mkv"), dup_key("Dracula (1992).mkv"));
     }
 }
