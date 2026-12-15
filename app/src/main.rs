@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cloud;
+mod downloads;
 mod find;
 mod menage;
 mod names;
@@ -907,6 +908,39 @@ async fn menage_trash(app: AppHandle, path: String) -> Result<(), String> {
         .map_err(|e| e.to_string())?
 }
 
+/// Ménage, onglet « Téléchargements » : vidéos du dossier Téléchargements de Windows.
+#[tauri::command]
+async fn downloads_scan(app: AppHandle) -> Result<downloads::Report, String> {
+    let root = read_root(&app).ok_or("Aucun dossier de films choisi.")?;
+    let dir = app
+        .path()
+        .download_dir()
+        .map_err(|_| "Dossier Téléchargements introuvable.".to_string())?
+        .to_string_lossy()
+        .into_owned();
+    tauri::async_runtime::spawn_blocking(move || downloads::scan(&dir, &root))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Range ces vidéos de Téléchargements dans le dossier des films (déplacées, pas copiées).
+#[tauri::command]
+async fn downloads_move(
+    app: AppHandle,
+    items: Vec<downloads::MoveItem>,
+) -> Result<Vec<downloads::MoveResult>, String> {
+    let root = read_root(&app).ok_or("Aucun dossier de films choisi.")?;
+    let dir = app
+        .path()
+        .download_dir()
+        .map_err(|_| "Dossier Téléchargements introuvable.".to_string())?
+        .to_string_lossy()
+        .into_owned();
+    tauri::async_runtime::spawn_blocking(move || downloads::move_all(&dir, &root, &items))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Fiche d'un film : met son fichier à la corbeille de Windows (récupérable).
 /// `rel` : chemin relatif au dossier des films, comme dans la base du site
 /// (« [ FILMS ]/US/Palm Springs.mkv »). Uniquement une vidéo du dossier des films.
@@ -978,6 +1012,8 @@ fn main() {
             menage_rename,
             menage_trash,
             trash_video,
+            downloads_scan,
+            downloads_move,
             renames_synced
         ])
         .setup(|app| {

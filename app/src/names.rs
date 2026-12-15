@@ -301,6 +301,20 @@ pub fn clean_file_name(name: &str) -> Option<String> {
     (!forbidden && out != name).then_some(out)
 }
 
+/// Nom de la série d'un épisode (« Pluribus.S01E05.MULTi.1080p.mkv » → « Pluribus »), sinon None.
+pub fn series_of(name: &str) -> Option<String> {
+    let cleaned = clean_file_name(name).unwrap_or_else(|| name.to_string());
+    let (stem, _) = split_ext(&cleaned);
+    let spaced = if stem.contains(' ') { stem.to_string() } else { stem.replace(['.', '_'], " ") };
+    let tokens: Vec<&str> = spaced.split_whitespace().collect();
+    let i = tokens.iter().position(|t| episode_of(t).is_some())?;
+    let title = tokens[..i]
+        .join(" ")
+        .trim_matches(|c: char| c == '-' || c == '–' || c.is_whitespace())
+        .to_string();
+    (title.chars().filter(|c| c.is_alphanumeric()).count() >= 2).then_some(title)
+}
+
 /// Clé de doublon plus souple : titre sans accents ni ponctuation, année à part
 /// (« Palm Springs » et « Palm Springs (2020) » se retrouvent ; deux années
 /// différentes, ce sont deux films). Pour un épisode, la clé s'arrête au S01E01.
@@ -417,6 +431,13 @@ mod tests {
             c("Les Mondes Engloutis - S02e18 Les Frères De Barkar x265-Amen.mkv"),
             "Les Mondes Engloutis - S02E18 Les Frères De Barkar.mkv"
         );
+    }
+
+    #[test]
+    fn series() {
+        assert_eq!(series_of("Pluribus.S01E05.MULTi.1080p.WEB.H265-GL0P.mkv").as_deref(), Some("Pluribus"));
+        assert_eq!(series_of("Les Mondes Engloutis - S02e18 Les Frères De Barkar.mkv").as_deref(), Some("Les Mondes Engloutis"));
+        assert_eq!(series_of("Dune.Part.Two.2024.1080p.mkv"), None);
     }
 
     #[test]

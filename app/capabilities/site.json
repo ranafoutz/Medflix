@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "site",
-  "description": "Le site Medflix peut parler au logiciel : suivi du chargement, pistes des films, raccourcis clavier, liens externes, ménage du dossier, fichier d'un film à la corbeille.",
+  "description": "Le site Medflix peut parler au logiciel : suivi du chargement, pistes des films, raccourcis clavier, liens externes, ménage du dossier, fichier d'un film à la corbeille, rangement des téléchargements.",
   "windows": [
     "main"
   ],
@@ -20,6 +20,8 @@
     "allow-menage-rename",
     "allow-menage-trash",
     "allow-renames-synced",
-    "allow-trash-video"
+    "allow-trash-video",
+    "allow-downloads-scan",
+    "allow-downloads-move"
   ]
 }
