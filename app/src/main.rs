@@ -907,6 +907,25 @@ async fn menage_trash(app: AppHandle, path: String) -> Result<(), String> {
         .map_err(|e| e.to_string())?
 }
 
+/// Fiche d'un film : met son fichier à la corbeille de Windows (récupérable).
+/// `rel` : chemin relatif au dossier des films, comme dans la base du site
+/// (« [ FILMS ]/US/Palm Springs.mkv »). Uniquement une vidéo du dossier des films.
+#[tauri::command]
+async fn trash_video(app: AppHandle, rel: String) -> Result<(), String> {
+    let root = read_root(&app).ok_or("Aucun dossier de films choisi.")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let rel = rel.replace('/', "\\");
+        let rel = rel.trim_start_matches('\\');
+        if rel.is_empty() || rel.split('\\').any(|p| p == ".." || p == ".") {
+            return Err("Chemin du fichier invalide".to_string());
+        }
+        let path = std::path::Path::new(&root).join(rel);
+        menage::to_trash(&root, &path.to_string_lossy())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn open_external(app: AppHandle, url: String) {
     if url.to_ascii_lowercase().starts_with("https://") {
@@ -958,6 +977,7 @@ fn main() {
             menage_scan,
             menage_rename,
             menage_trash,
+            trash_video,
             renames_synced
         ])
         .setup(|app| {

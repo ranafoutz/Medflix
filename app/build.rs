@@ -12,6 +12,7 @@ fn main() {
             "menage_scan",
             "menage_rename",
             "menage_trash",
+            "trash_video",
             "renames_synced",
         ]),
     ))
