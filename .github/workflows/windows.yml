@@ -90,8 +90,7 @@ jobs:
         with:
           tag_name: ${{ steps.release.outputs.tag }}
           name: Medflix ${{ steps.release.outputs.tag }}
-          make_latest: false
-          prerelease: true
+          make_latest: true
           files: |
             app/target/release/bundle/nsis/*-setup.exe
             app/target/release/bundle/nsis/*-setup.exe.sig
