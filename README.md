@@ -43,6 +43,7 @@ Le dossier des films choisi dans l'ancienne version est repris automatiquement.
 ## Fabrication
 
 L'installateur est fabriqué automatiquement par GitHub (onglet **Actions**) à chaque modification du dossier `app/`.
+Ses écrans (ciel noir, astrolabe) sont dans `app/installateur/` : `dessiner.py` les dessine, `ecrans.nsh` les affiche, `modele.nsi` est le modèle de Tauri adapté (à garder en phase avec la version de `@tauri-apps/cli` du workflow).
 Il se télécharge en bas de la page de la dernière exécution, dans « Artifacts ».
 Une version taguée `v…` est en plus publiée dans **Releases**.
 

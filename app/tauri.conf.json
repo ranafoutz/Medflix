@@ -35,7 +35,8 @@
           "French"
         ],
         "displayLanguageSelector": false,
-        "installerIcon": "icons/icon.ico"
+        "installerIcon": "icons/icon.ico",
+        "template": "installateur/modele.nsi"
       }
     },
     "createUpdaterArtifacts": true

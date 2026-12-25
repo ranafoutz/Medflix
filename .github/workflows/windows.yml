@@ -35,7 +35,8 @@ jobs:
         run: cargo test --locked || cargo test
 
       - name: Outil Tauri
-        run: npm install --global @tauri-apps/cli@^2
+        # Version fixe : app/installateur/modele.nsi est le modèle de cette version précise.
+        run: npm install --global @tauri-apps/cli@2.13.1
 
       - name: Construction de l'installateur (signé pour les mises à jour)
         env:
