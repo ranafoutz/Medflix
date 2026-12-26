@@ -426,6 +426,14 @@ Section Install
     !insertmacro NSIS_HOOK_POSTINSTALL
   !endif
 
+  ; Medflix : ajoute OneDrive s'il manque, en arrière-plan et sans fenêtre (voir onedrive.rs).
+  ; Jamais pendant une mise à jour ou une installation automatique.
+  ${If} $PassiveMode <> 1
+  ${AndIf} $UpdateMode <> 1
+  ${AndIfNot} ${Silent}
+    Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --prepare-onedrive'
+  ${EndIf}
+
   ; Medflix : toujours, la page de fin suit d'elle-même
   SetAutoClose true
 SectionEnd

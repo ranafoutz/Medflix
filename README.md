@@ -13,6 +13,9 @@ Il remplace l'ancienne version Electron (0.14.0). L'installateur passe d'environ
 - **Sécurité** : seules les vidéos du dossier choisi sur le PC peuvent être ouvertes. Le site n'est jamais cru sur parole.
 - **Dossier des films trouvé tout seul** : au premier lancement, ou si le disque a changé, Medflix cherche les films du
   catalogue sur le PC, dans OneDrive et sur les disques branchés, puis demande juste « C'est bien ça ? ».
+- **OneDrive s'il manque** : après une installation à la main (jamais une mise à jour), l'installateur lance
+  `medflix.exe --prepare-onedrive`, qui installe OneDrive depuis Microsoft, sans fenêtre. Si l'administrateur du PC
+  l'interdit, rien n'est fait. La connexion au compte reste à faire par la personne.
 - **Film déplacé** : si le chemin envoyé par le site est faux, Medflix cherche le même nom de fichier dans le dossier
   choisi, sous-dossiers compris, et propose les exemplaires un par un s'il y en a plusieurs.
 - **OneDrive** : un film « en ligne uniquement » est d'abord téléchargé, avec l'affiche, une barre de progression

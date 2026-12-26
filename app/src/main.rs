@@ -7,6 +7,8 @@ mod find;
 mod library;
 mod menage;
 mod names;
+mod net;
+mod onedrive;
 mod paths;
 mod tracks;
 mod stats;
@@ -1139,6 +1141,13 @@ fn check_for_update(app: AppHandle) {
 }
 
 fn main() {
+    // Appelé par l'installateur, sans ouvrir Medflix.
+    if std::env::args().any(|a| a == onedrive::PREPARE) {
+        if let Err(e) = onedrive::prepare() {
+            eprintln!("OneDrive : {e}");
+        }
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(w) = window(app) {

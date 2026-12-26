@@ -4,12 +4,10 @@
 //! Une version = un dossier (`3.0.24/`) : la nouvelle s'installe à côté de l'ancienne,
 //! qui reste utilisable tant que tout n'est pas vérifié et déplié.
 
-use sha2::{Digest, Sha256};
-use std::io::Write;
+use crate::net;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 /// Dépôt officiel. `last/win64/` montre toujours la dernière version publiée.
 pub const SOURCE: &str = "https://download.videolan.org/pub/videolan/vlc/";
@@ -144,26 +142,8 @@ pub fn clean(dir: &Path) {
 
 /// Prend la dernière version si elle est plus récente que la nôtre. Vrai si une copie a été posée.
 pub async fn refresh(source: &str, dir: &Path, progress: &Progress) -> Result<bool, String> {
-    let _ = rustls::crypto::ring::default_provider().install_default(); // déjà fait : sans effet
-    let client = reqwest::Client::builder()
-        .https_only(source.starts_with("https://"))
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let get = |url: String| {
-        let client = client.clone();
-        async move {
-            client
-                .get(url)
-                .send()
-                .await
-                .and_then(|r| r.error_for_status())
-                .map_err(|e| e.to_string())
-        }
-    };
-    let page = get(format!("{source}last/win64/")).await?;
-    let page = page.text().await.map_err(|e| e.to_string())?;
+    let client = net::client(source.starts_with("https://"))?;
+    let page = net::text(&client, &format!("{source}last/win64/")).await?;
     let wanted = latest(&page).ok_or("aucune version de VLC trouvée")?;
     if own(dir).is_some_and(|(have, _)| version(&have) >= version(&wanted)) {
         return Ok(false);
@@ -171,29 +151,13 @@ pub async fn refresh(source: &str, dir: &Path, progress: &Progress) -> Result<bo
 
     let file = format!("vlc-{wanted}-win64.zip");
     let base = format!("{source}{wanted}/win64/{file}");
-    let sums = get(format!("{base}.sha256")).await?;
-    let sums = sums.text().await.map_err(|e| e.to_string())?;
+    let sums = net::text(&client, &format!("{base}.sha256")).await?;
     let expected = checksum(&sums, &file).ok_or("empreinte de VLC introuvable")?;
 
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let part = dir.join(format!("{file}.part"));
     let result = async {
-        let mut answer = get(base).await?;
-        progress.total.store(answer.content_length().unwrap_or(0), Ordering::Relaxed);
-        let mut out = std::fs::File::create(&part).map_err(|e| e.to_string())?;
-        let mut hash = Sha256::new();
-        let mut size = 0u64;
-        while let Some(chunk) = answer.chunk().await.map_err(|e| e.to_string())? {
-            size += chunk.len() as u64;
-            if size > MAX_ZIP {
-                return Err("fichier de VLC trop gros".to_string());
-            }
-            hash.update(&chunk);
-            out.write_all(&chunk).map_err(|e| e.to_string())?;
-            progress.bytes.store(size, Ordering::Relaxed);
-        }
-        drop(out);
-        let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let got = net::download(&client, &base, &part, MAX_ZIP, &progress.bytes, &progress.total).await?;
         if got != expected {
             return Err("le fichier de VLC reçu est abîmé".to_string());
         }
@@ -231,7 +195,8 @@ fn install(zip: &Path, dir: &Path, wanted: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader};
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
@@ -356,6 +321,8 @@ mod tests {
     #[ignore = "télécharge VLC"]
     #[cfg(windows)]
     fn vrai_vlc_lit_un_fichier() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
         let dir = scratch("reel");
         let progress = Progress::default();
         assert_eq!(tauri::async_runtime::block_on(refresh(SOURCE, &dir, &progress)), Ok(true));

@@ -118,6 +118,7 @@ def screen(name, state, k):
         title(g, "MEDFLIX", "CINÉMATHÈQUE PERSONNELLE")
         button(g, (212, 366, 388, 404), "INSTALLER", state == "main")
         close(g, state == "x")
+        g.text(W / 2, 416, "OneDrive sera ajouté s'il manque", 10.5, 0.8, weight=500, space=0.08)
     elif name == "install":
         title(g, "INSTALLATION", "UN INSTANT")
         # Rail gradué ; la barre de progression de Windows vient dans l'ouverture.
