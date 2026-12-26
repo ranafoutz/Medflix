@@ -381,6 +381,8 @@ fn set_fullscreen(app: &AppHandle, on: bool) {
     }
     if let Some(page) = site(app) {
         let _ = page.eval(format!("window.__medflixFs = {on};"));
+        // La barre du haut a pu garder les touches (clic sur son bouton), puis disparaître.
+        let _ = page.set_focus();
     }
     layout(app);
 }
@@ -1199,6 +1201,7 @@ fn main() {
                 .background_color(Color(0, 0, 0, 255))
                 .additional_browser_args(BROWSER_ARGS)
                 .initialization_script(page_script())
+                .initialization_script_for_all_frames(include_str!("../scripts/frames.js"))
                 .on_navigation(move |url| {
                     if url.scheme().eq_ignore_ascii_case("vlc") {
                         // Seule la page de Medflix peut demander une lecture.

@@ -21,6 +21,7 @@ Il remplace l'ancienne version Electron (0.14.0). L'installateur passe d'environ
 - **OneDrive** : un film « en ligne uniquement » est d'abord téléchargé, avec l'affiche, une barre de progression
   et le temps restant. Échap ou un clic à côté réduit la grande vue en mini barre. On peut annuler.
 - **Profil** : l'écran « Qui regarde ? » s'affiche à chaque lancement (F5 garde le profil choisi).
+- **Croix du plein écran** : elle descend du bord haut quand la souris le touche, même pendant une bande-annonce.
 - **Liens externes** : ils s'ouvrent dans le navigateur habituel.
 - **Une seule fenêtre** : relancer Medflix ramène la fenêtre déjà ouverte.
 - **Barre de titre noire** : hors plein écran, une fine barre noire remplace celle de Windows
@@ -40,7 +41,7 @@ Le dossier des films choisi dans l'ancienne version est repris automatiquement.
 | Touche | Action |
 | --- | --- |
 | Échap | Quitter le plein écran (toujours en premier) |
-| F11 | Plein écran / fenêtre |
+| F11 ou Alt+Entrée | Plein écran / fenêtre |
 | F5 ou Ctrl+R | Recharger le site |
 | Ctrl+O | Choisir le dossier des films |
 | Ctrl+M | Ménage du dossier |
