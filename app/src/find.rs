@@ -11,7 +11,12 @@ fn same(name: &str) -> String {
 }
 
 /// Parcourt `root` et ses sous-dossiers ; appelle `on_file` pour chaque fichier.
-fn walk(root: &Path, mut on_file: impl FnMut(&Path, &str)) {
+fn walk(root: &Path, on_file: impl FnMut(&Path, &str)) {
+    walk_where(root, &|_| true, on_file);
+}
+
+/// Pareil, en n'entrant que dans les dossiers dont le nom convient à `enter`.
+pub fn walk_where(root: &Path, enter: &dyn Fn(&str) -> bool, mut on_file: impl FnMut(&Path, &str)) {
     const MAX_DEPTH: usize = 12;
     const MAX_DIRS: usize = 20_000;
     let mut queue = VecDeque::from([(root.to_path_buf(), 0usize)]);
@@ -37,7 +42,7 @@ fn walk(root: &Path, mut on_file: impl FnMut(&Path, &str)) {
             };
             if !is_dir {
                 on_file(&path, &name);
-            } else if depth < MAX_DEPTH {
+            } else if depth < MAX_DEPTH && enter(&name) {
                 queue.push_back((path, depth + 1));
             }
         }

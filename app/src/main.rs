@@ -4,11 +4,13 @@
 mod cloud;
 mod downloads;
 mod find;
+mod library;
 mod menage;
 mod names;
 mod paths;
 mod tracks;
 mod stats;
+mod vlc;
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -80,6 +82,10 @@ struct Shared {
     choosing: Mutex<()>,
     /// Dernière réponse du suivi affiché dans la page.
     report: Mutex<Option<Value>>,
+    /// Préparation du lecteur vidéo.
+    player: vlc::Progress,
+    /// Dossiers trouvés par la dernière recherche : les seuls que le site peut faire adopter.
+    found: Mutex<Vec<String>>,
 }
 
 fn window(app: &AppHandle) -> Option<Window> {
@@ -408,17 +414,76 @@ fn in_page(app: &AppHandle, code: &str) {
     }
 }
 
-fn find_vlc() -> Option<PathBuf> {
-    ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
-        .iter()
-        .filter_map(|v| std::env::var(v).ok())
-        .map(|dir| {
-            PathBuf::from(dir)
-                .join("VideoLAN")
-                .join("VLC")
-                .join("vlc.exe")
-        })
-        .find(|exe| exe.exists())
+/// Dossier de notre copie de VLC (retiré par le désinstallateur, voir modele.nsi).
+fn player_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_local_data_dir().ok().map(|d| d.join("vlc"))
+}
+
+/// Lecteur prêt à servir : celui du PC, sinon notre copie avec ses options.
+fn find_vlc(app: &AppHandle) -> Option<(PathBuf, &'static [&'static str])> {
+    if let Some(exe) = vlc::system() {
+        return Some((exe, &[]));
+    }
+    let (_, exe) = vlc::own(&player_dir(app)?)?;
+    Some((exe, &vlc::OWN_ARGS))
+}
+
+/// Télécharge ou met à jour notre copie de VLC, une seule fois à la fois.
+fn refresh_player(app: &AppHandle) {
+    let progress = &app.state::<Shared>().player;
+    let Some(dir) = player_dir(app) else { return };
+    if progress.running.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    progress.bytes.store(0, Ordering::Relaxed);
+    progress.total.store(0, Ordering::Relaxed);
+    // Hors connexion ou site injoignable : nouvel essai au prochain démarrage ou au prochain film.
+    if let Err(e) = tauri::async_runtime::block_on(vlc::refresh(vlc::SOURCE, &dir, progress)) {
+        eprintln!("VLC : {e}");
+    }
+    progress.running.store(false, Ordering::SeqCst);
+}
+
+/// Au démarrage, si le PC n'a pas VLC : range les restes, puis prend la dernière version.
+fn prepare_player(app: AppHandle) {
+    std::thread::spawn(move || {
+        if vlc::system().is_some() {
+            return;
+        }
+        if let Some(dir) = player_dir(&app) {
+            vlc::clean(&dir);
+            // Déjà un lecteur : la mise à jour laisse d'abord le site se charger.
+            if vlc::own(&dir).is_some() {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
+        refresh_player(&app);
+    });
+}
+
+/// Le lecteur, en attendant sa première préparation si besoin. Err : attente annulée.
+fn wait_for_player(app: &AppHandle, file: &str) -> Result<Option<(PathBuf, &'static [&'static str])>, ()> {
+    if let Some(player) = find_vlc(app) {
+        return Ok(Some(player));
+    }
+    let worker = {
+        let app = app.clone();
+        std::thread::spawn(move || refresh_player(&app))
+    };
+    let progress = &app.state::<Shared>().player;
+    let mut view = Loading::start(app, file);
+    // Le démarrage a pu commencer avant nous : on attend la fin de l'un comme de l'autre.
+    while !worker.is_finished() || progress.running.load(Ordering::SeqCst) {
+        let bytes = progress.bytes.load(Ordering::Relaxed);
+        let percent = (bytes * 100).checked_div(progress.total.load(Ordering::Relaxed));
+        if view.tick(percent.filter(|p| *p > 0), "Préparation du lecteur") {
+            view.end();
+            return Err(());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    view.end();
+    Ok(find_vlc(app))
 }
 
 fn open_with_default(app: &AppHandle, file: &str) {
@@ -428,16 +493,71 @@ fn open_with_default(app: &AppHandle, file: &str) {
     }
 }
 
+// ---------- Suivi d'une attente : page et barre des tâches ----------
+
+/// Suivi affiché pendant qu'un film se prépare (grande vue sur la fiche, ou mini barre).
+struct Loading<'a> {
+    app: &'a AppHandle,
+    /// Nom affiché si la fiche n'est pas ouverte.
+    name: String,
+    /// Fiche suivie : titre, affiche, bande-annonce.
+    target: Value,
+}
+
+impl<'a> Loading<'a> {
+    fn start(app: &'a AppHandle, file: &str) -> Self {
+        *app.state::<Shared>().report.lock().unwrap() = None;
+        let name = std::path::Path::new(file)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Loading { app, name, target: Value::Null }
+    }
+
+    /// Affiche l'avancement ; vrai si l'utilisateur vient d'annuler.
+    fn tick(&mut self, percent: Option<u64>, label: &str) -> bool {
+        let view = json!({ "percent": percent, "label": label });
+        if let Some(w) = window(self.app) {
+            let _ = w.set_progress_bar(ProgressBarState {
+                status: Some(match percent {
+                    Some(_) => ProgressBarStatus::Normal,
+                    None => ProgressBarStatus::Indeterminate,
+                }),
+                progress: percent,
+            });
+        }
+        if let Some(page) = site(self.app) {
+            let _ = page.eval(format!(
+                "window.__medflixBridge && window.__medflixBridge.tick({target}, {view}, {name});",
+                target = self.target,
+                name = Value::String(self.name.clone())
+            ));
+        }
+        let Some(report) = self.app.state::<Shared>().report.lock().unwrap().take() else {
+            return false;
+        };
+        if let Some(t) = report.get("target").filter(|t| !t.is_null()) {
+            self.target = t.clone();
+        }
+        report.get("cancel").and_then(Value::as_bool) == Some(true)
+    }
+
+    /// Retire le suivi et la bande-annonce.
+    fn end(&self) {
+        if let Some(w) = window(self.app) {
+            let _ = w.set_progress_bar(ProgressBarState {
+                status: Some(ProgressBarStatus::None),
+                progress: None,
+            });
+        }
+        in_page(self.app, "end()");
+    }
+}
+
 // ---------- Téléchargement OneDrive avec suivi ----------
 
 /// Renvoie true si le fichier est prêt, false si annulé ou en erreur.
 fn download_with_progress(app: &AppHandle, file: &str) -> bool {
-    let shared = app.state::<Shared>();
-    *shared.report.lock().unwrap() = None;
-    let name = std::path::Path::new(file)
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
     let total = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
     let done = Arc::new(AtomicU64::new(0));
     let on_disk = Arc::new(AtomicU64::new(0));
@@ -452,7 +572,7 @@ fn download_with_progress(app: &AppHandle, file: &str) -> bool {
 
     let started = Instant::now();
     let mut stats = stats::Stats::new(total);
-    let mut target = Value::Null; // fiche suivie : titre, affiche, bande-annonce
+    let mut view = Loading::start(app, file);
     let mut last_disk = 0u64;
     while !reader.is_finished() {
         // Une taille égale au total avant la fin ne prouve rien : on l'ignore.
@@ -469,33 +589,8 @@ fn download_with_progress(app: &AppHandle, file: &str) -> bool {
             Some(s) => format!("Reste env. {}", stats::format_duration(s)),
             None => "Chargement".to_string(),
         };
-        let view = json!({ "percent": if m.bytes > 0 { json!(percent) } else { Value::Null }, "label": label });
-        if let Some(w) = window(app) {
-            let _ = w.set_progress_bar(if m.bytes > 0 {
-                ProgressBarState {
-                    status: Some(ProgressBarStatus::Normal),
-                    progress: Some(percent),
-                }
-            } else {
-                ProgressBarState {
-                    status: Some(ProgressBarStatus::Indeterminate),
-                    progress: None,
-                }
-            });
-        }
-        if let Some(page) = site(app) {
-            let _ = page.eval(format!(
-                "window.__medflixBridge && window.__medflixBridge.tick({target}, {view}, {name});",
-                name = Value::String(name.clone())
-            ));
-        }
-        if let Some(report) = shared.report.lock().unwrap().take() {
-            if let Some(t) = report.get("target").filter(|t| !t.is_null()) {
-                target = t.clone();
-            }
-            if report.get("cancel").and_then(Value::as_bool) == Some(true) {
-                cancel.store(true, Ordering::Relaxed);
-            }
+        if view.tick((m.bytes > 0).then_some(percent), &label) {
+            cancel.store(true, Ordering::Relaxed);
         }
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -503,14 +598,7 @@ fn download_with_progress(app: &AppHandle, file: &str) -> bool {
     let result = reader
         .join()
         .unwrap_or_else(|_| Err(std::io::Error::other("lecture interrompue")));
-    if let Some(w) = window(app) {
-        let _ = w.set_progress_bar(ProgressBarState {
-            status: Some(ProgressBarStatus::None),
-            progress: None,
-        });
-    }
-    // Retire le suivi et la bande-annonce avant de lancer le film.
-    in_page(app, "end()");
+    view.end();
     match result {
         Ok(complete) => complete && !cancel.load(Ordering::Relaxed),
         Err(e) => {
@@ -653,14 +741,19 @@ fn play_inner(app: &AppHandle, url: &str) -> Result<(), &'static str> {
     if cloud::is_online_only(&file) && !download_with_progress(app, &file) {
         return Err("Le téléchargement OneDrive n'a pas abouti.");
     }
+    let Ok(player) = wait_for_player(app, &file) else {
+        return Err("Lecture annulée.");
+    };
     step_aside(app);
-    let Some(vlc) = find_vlc() else {
+    // Pas de VLC (hors connexion au premier film, par exemple) : le lecteur de Windows.
+    let Some((vlc, own_args)) = player else {
         open_with_default(app, &file);
         return Ok(());
     };
     // Instance dédiée : sa fermeture signale la fin de la lecture.
     match Command::new(vlc)
         .args(["--no-one-instance", "--fullscreen", "--play-and-exit"])
+        .args(own_args)
         .args(track_args(&file, &choice))
         .arg(&file)
         .spawn()
@@ -728,6 +821,60 @@ async fn media_tracks(app: AppHandle, url: String) -> tracks::Info {
     })
     .await
     .unwrap_or_else(|_| tracks::Info::with_status("unknown"))
+}
+
+// ---------- Dossier des films trouvé tout seul (fenêtre d'accueil du site) ----------
+
+/// Dossier enregistré, s'il est accessible, et disques présents (le site guette un branchement).
+#[derive(serde::Serialize)]
+struct LibraryStatus {
+    root: Option<String>,
+    ok: bool,
+    drives: Vec<String>,
+}
+
+#[tauri::command]
+async fn library_status(app: AppHandle) -> LibraryStatus {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = read_root(&app);
+        LibraryStatus {
+            ok: root.as_deref().is_some_and(find::is_folder),
+            root,
+            drives: library::drives(),
+        }
+    })
+    .await
+    .unwrap_or(LibraryStatus { root: None, ok: true, drives: Vec::new() })
+}
+
+/// Cherche les films du catalogue sur ce PC. `films` : « [ FILMS ]/US/x.mkv ».
+#[tauri::command]
+async fn library_search(app: AppHandle, films: Vec<String>) -> Vec<library::Found> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let found = library::search(&library::places(), &films);
+        *app.state::<Shared>().found.lock().unwrap() = found.iter().map(|f| f.root.clone()).collect();
+        found
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Adopte un dossier proposé par la dernière recherche, et aucun autre.
+#[tauri::command]
+fn library_use(app: AppHandle, root: String) -> bool {
+    let known = app.state::<Shared>().found.lock().unwrap().contains(&root);
+    if known {
+        write_root(&app, &root);
+    }
+    known
+}
+
+/// Choix à la main, dans la fenêtre de Windows. Vrai si un dossier a été retenu.
+#[tauri::command]
+async fn library_choose(app: AppHandle) -> bool {
+    tauri::async_runtime::spawn_blocking(move || choose_root(&app).is_some())
+        .await
+        .unwrap_or(false)
 }
 
 #[tauri::command]
@@ -1014,10 +1161,15 @@ fn main() {
             trash_video,
             downloads_scan,
             downloads_move,
-            renames_synced
+            renames_synced,
+            library_status,
+            library_search,
+            library_use,
+            library_choose
         ])
         .setup(|app| {
             check_for_update(app.handle().clone());
+            prepare_player(app.handle().clone());
             let handle = app.handle().clone();
             let address: Url = SITE.parse().expect("adresse du site");
             // Fenêtre sans cadre Windows : une barre noire (bar.html) au-dessus du site.

@@ -34,6 +34,9 @@ jobs:
       - name: Tests (chemins Windows, recherche, temps restant)
         run: cargo test --locked || cargo test
 
+      - name: Essai du lecteur (vrai VLC pris sur videolan.org)
+        run: cargo test -- --ignored --nocapture
+
       - name: Outil Tauri
         # Version fixe : app/installateur/modele.nsi est le modèle de cette version précise.
         run: npm install --global @tauri-apps/cli@2.13.1

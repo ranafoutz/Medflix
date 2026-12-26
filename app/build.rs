@@ -16,6 +16,10 @@ fn main() {
             "downloads_scan",
             "downloads_move",
             "renames_synced",
+            "library_status",
+            "library_search",
+            "library_use",
+            "library_choose",
         ]),
     ))
     .expect("préparation de Tauri impossible");

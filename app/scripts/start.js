@@ -27,7 +27,7 @@
   window.__medflixFs = true;
   // Le site sait que cette version confirme le lancement de VLC (télécommande)
   // et choisit langue / sous-titres au lancement.
-  window.__medflixCaps = { playResult: true, tracks: true };
+  window.__medflixCaps = { playResult: true, tracks: true, library: true };
 
   window.addEventListener("keydown", (event) => {
     const key = (event.key || "").toLowerCase();

@@ -528,6 +528,11 @@ Section Uninstall
   {{/each}}
   RMDir "$INSTDIR"
 
+  ; Medflix : la copie de VLC que l'appli gère elle-même
+  ${If} $UpdateMode <> 1
+    RmDir /r "$LOCALAPPDATA\${BUNDLEID}\vlc"
+  ${EndIf}
+
   ; Remove shortcuts if not updating
   ${If} $UpdateMode <> 1
     !insertmacro DeleteAppUserModelId
