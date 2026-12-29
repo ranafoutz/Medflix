@@ -159,6 +159,10 @@ fn look(app: &AppHandle, film: &Film) -> View {
 
 #[tauri::command(async)]
 fn film_do(app: AppHandle, film: State<Arc<Film>>, action: String, value: Option<f64>) {
+    #[cfg(debug_assertions)]
+    if let Some(note) = action.strip_prefix("note ") {
+        return say(note);
+    }
     let number = value.unwrap_or(0.0);
     match action.as_str() {
         "close" => return close(&app, &film, 0),
@@ -443,6 +447,10 @@ pub fn run(request: Request, browser_args: &'static str) {
                     if line.trim() == "etat" {
                         let view = look(&handle, &handle.state::<Arc<Film>>());
                         say(&serde_json::to_string(&view).unwrap_or_default());
+                    } else if let Some(code) = line.strip_prefix("js ") {
+                        if let Some(top) = handle.get_webview_window("commandes") {
+                            let _ = top.eval(code);
+                        }
                     }
                 }
             });
@@ -536,6 +544,7 @@ mod tests {
             let mut robot = Robot { answers: lines_of(shell.stdout.take().unwrap()), input: shell.stdin.take().unwrap() };
             robot.run("Add-Type -AssemblyName System.Windows.Forms,System.Drawing");
             robot.run("Add-Type -Name M -Namespace W -MemberDefinition '[DllImport(\"user32.dll\")] public static extern void mouse_event(uint f, int x, int y, uint d, int e);'");
+            robot.run("Add-Type -Name K -Namespace W -MemberDefinition '[DllImport(\"user32.dll\")] public static extern void keybd_event(byte v, byte s, uint f, int e);'");
             robot
         }
         fn run(&mut self, command: &str) {
@@ -565,6 +574,20 @@ mod tests {
                  $i.Save('{}', [Drawing.Imaging.ImageFormat]::Png)",
                 out.join(format!("{name}.png")).display()
             ));
+        }
+    }
+
+    /// L'entrée du lecteur, utilisée à deux endroits de l'essai.
+    #[cfg(windows)]
+    struct Shared<'a>(&'a std::cell::RefCell<std::process::ChildStdin>);
+
+    #[cfg(windows)]
+    impl Write for Shared<'_> {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().write(data)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.borrow_mut().flush()
         }
     }
 
@@ -618,14 +641,15 @@ mod tests {
             .spawn()
             .unwrap();
         let lines = lines_of(child.stdout.take().unwrap());
-        let mut input = child.stdin.take().unwrap();
+        let input = std::cell::RefCell::new(child.stdin.take().unwrap());
+        let mut probe = Shared(&input);
         assert_eq!(lines.recv_timeout(Duration::from_secs(60)).as_deref(), Ok(STARTED));
         println!("::notice::lecteur intégré : film à l'écran en {} ms", begun.elapsed().as_millis());
 
         // Chaque geste, puis ce que le lecteur en dit.
         let mut report = Vec::new();
         let mut look = |step: &str, good: &dyn Fn(&serde_json::Value) -> bool| {
-            writeln!(input, "etat").unwrap();
+            writeln!(Shared(&input), "etat").unwrap();
             let line = lines.recv_timeout(Duration::from_secs(10)).unwrap_or_default();
             let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
             let ok = good(&v);
@@ -675,6 +699,18 @@ mod tests {
         robot.keys("%{ENTER}");
         nap(1200);
         look("Alt+Entrée repasse en fenêtre", &|v| v["fullscreen"] == false);
+        // Ce que la page reçoit vraiment pour Alt+Entrée, envoyé de deux façons.
+        for (how, code) in [("SendKeys", "[System.Windows.Forms.SendKeys]::SendWait('%{ENTER}')"),
+            ("clavier", "[W.K]::keybd_event(18,56,0,0); Start-Sleep -m 60; [W.K]::keybd_event(13,28,0,0); Start-Sleep -m 60; [W.K]::keybd_event(13,28,2,0); [W.K]::keybd_event(18,56,2,0)")] {
+            writeln!(probe, "js window.__k = []; for (const t of ['keydown','keyup']) addEventListener(t, (e) => window.__k.push(t.slice(3) + ':' + e.key + (e.altKey ? '+alt' : '')), {{ capture: true }})").unwrap();
+            nap(300);
+            robot.run(code);
+            nap(900);
+            writeln!(probe, "js __TAURI_INTERNALS__.invoke('film_do', {{ action: 'note ' + JSON.stringify(window.__k) }})").unwrap();
+            let heard = lines.recv_timeout(Duration::from_secs(5));
+            let v = { writeln!(probe, "etat").unwrap(); lines.recv_timeout(Duration::from_secs(5)).unwrap_or_default() };
+            println!("::notice::Alt+Entrée par {how} : page={heard:?} plein={}", v.contains("\"fullscreen\":true"));
+        }
         robot.keys("{F11}");
         nap(1000);
         nap(3500);
