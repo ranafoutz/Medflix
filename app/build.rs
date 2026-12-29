@@ -20,6 +20,8 @@ fn main() {
             "library_search",
             "library_use",
             "library_choose",
+            "film_state",
+            "film_do",
         ]),
     ))
     .expect("préparation de Tauri impossible");

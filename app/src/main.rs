@@ -3,8 +3,10 @@
 
 mod cloud;
 mod downloads;
+mod film;
 mod find;
 mod library;
+mod libvlc;
 mod menage;
 mod names;
 mod net;
@@ -16,7 +18,7 @@ mod vlc;
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -86,6 +88,8 @@ struct Shared {
     report: Mutex<Option<Value>>,
     /// Préparation du lecteur vidéo.
     player: vlc::Progress,
+    /// Film en cours dans le lecteur intégré : de quoi lui dire de s'arrêter.
+    film: Mutex<Option<std::process::ChildStdin>>,
     /// Dossiers trouvés par la dernière recherche : les seuls que le site peut faire adopter.
     found: Mutex<Vec<String>>,
 }
@@ -451,7 +455,8 @@ fn refresh_player(app: &AppHandle) {
 /// Au démarrage, si le PC n'a pas VLC : range les restes, puis prend la dernière version.
 fn prepare_player(app: AppHandle) {
     std::thread::spawn(move || {
-        if vlc::system().is_some() {
+        // Un VLC 32 bits ne suffit pas au lecteur intégré : notre copie le complète.
+        if system_engine().is_some() {
             return;
         }
         if let Some(dir) = player_dir(&app) {
@@ -725,6 +730,147 @@ fn track_args(file: &str, choice: &[(String, String)]) -> Vec<String> {
     args
 }
 
+/// Dossier du VLC installé sur le PC, si Medflix peut se servir de son moteur.
+fn system_engine() -> Option<PathBuf> {
+    let dir = vlc::system()?.parent()?.to_path_buf();
+    vlc::has_engine(&dir).then_some(dir)
+}
+
+fn engine(app: &AppHandle) -> Option<PathBuf> {
+    system_engine().or_else(|| {
+        let (_, exe) = vlc::own(&player_dir(app)?)?;
+        let dir = exe.parent()?.to_path_buf();
+        vlc::has_engine(&dir).then_some(dir)
+    })
+}
+
+/// Lit le film dans Medflix (voir film.rs). Faux : rien n'est à l'écran, à ouvrir dans VLC.
+fn play_inside(app: &AppHandle, file: &str, choice: &[(String, String)]) -> bool {
+    let (Some(engine), Some(w)) = (engine(app), window(app)) else {
+        return false;
+    };
+    let (Ok(exe), Some(memory)) = (std::env::current_exe(), data_file(app, "lecteur.json")) else {
+        return false;
+    };
+    stop_film(app);
+
+    let name = std::path::Path::new(file)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let clean = names::clean_file_name(&name).unwrap_or(name);
+    // « --no-spu » interdirait d'activer un sous-titre en cours de film.
+    let mut options = track_args(file, choice);
+    let no_subtitles = options.iter().any(|o| o == "--no-spu");
+    options.retain(|o| o != "--no-spu");
+    let request = film::Request {
+        file: file.to_string(),
+        title: clean.rsplit_once('.').map_or(clean.as_str(), |(stem, _)| stem).to_string(),
+        engine,
+        options,
+        no_subtitles,
+        rect: match (w.inner_position(), w.inner_size()) {
+            (Ok(at), Ok(size)) => Some([at.x, at.y, size.width as i32, size.height as i32]),
+            _ => None,
+        },
+        fullscreen: w.is_fullscreen().unwrap_or(true),
+        memory,
+    };
+    let Ok(request) = serde_json::to_string(&request) else {
+        return false;
+    };
+    let Ok(mut child) = Command::new(exe)
+        .arg(format!("{}{request}", film::ARG))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    allow_foreground(child.id());
+    let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        return false;
+    };
+    // Chaque ligne du lecteur, puis la fermeture du canal quand il s'arrête.
+    let (tell, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(output).lines().map_while(Result::ok) {
+            if tell.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let started = loop {
+        match lines.recv_timeout(Duration::from_secs(30)) {
+            Ok(line) if line == film::STARTED => break true,
+            Ok(_) => {}
+            Err(_) => break false,
+        }
+    };
+    if !started {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
+
+    let shared = app.state::<Shared>();
+    *shared.film.lock().unwrap() = Some(input);
+    shared.players.fetch_add(1, Ordering::SeqCst);
+    // Le film est exactement par-dessus : Medflix peut disparaître sans que rien ne clignote.
+    let _ = w.hide();
+    let app = app.clone();
+    std::thread::spawn(move || {
+        while let Ok(line) = lines.recv() {
+            if line == film::FINISHED {
+                break;
+            }
+        }
+        let shared = app.state::<Shared>();
+        *shared.film.lock().unwrap() = None;
+        // De retour sous le film avant qu'il disparaisse (ou tout de suite s'il a planté).
+        if let Some(w) = window(&app) {
+            let _ = w.show();
+        }
+        let _ = child.wait();
+        shared.players.fetch_sub(1, Ordering::SeqCst);
+        if let Some(w) = window(&app) {
+            let _ = w.set_focus();
+        }
+        if let Some(page) = site(&app) {
+            let _ = page.set_focus();
+        }
+    });
+    true
+}
+
+/// Un autre film est demandé (télécommande) : celui en cours note où il en est et se ferme.
+fn stop_film(app: &AppHandle) {
+    use std::io::Write;
+    let shared = app.state::<Shared>();
+    let Some(mut input) = shared.film.lock().unwrap().take() else {
+        return;
+    };
+    let before = shared.players.load(Ordering::SeqCst);
+    let _ = writeln!(input, "{}", film::STOP);
+    let _ = input.flush();
+    let begun = Instant::now();
+    while shared.players.load(Ordering::SeqCst) >= before && begun.elapsed() < Duration::from_secs(6) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Windows ne laisse passer devant que les programmes autorisés par celui qui est devant.
+fn allow_foreground(process: u32) {
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(process);
+    }
+    #[cfg(not(windows))]
+    let _ = process;
+}
+
 fn play_inner(app: &AppHandle, url: &str) -> Result<(), &'static str> {
     let (url, choice) = track_choice(url);
     let wanted = paths::parse_vlc_url(url);
@@ -748,6 +894,9 @@ fn play_inner(app: &AppHandle, url: &str) -> Result<(), &'static str> {
     let Ok(player) = wait_for_player(app, &file) else {
         return Err("Lecture annulée.");
     };
+    if play_inside(app, &file, &choice) {
+        return Ok(());
+    }
     step_aside(app);
     // Pas de VLC (hors connexion au premier film, par exemple) : le lecteur de Windows.
     let Some((vlc, own_args)) = player else {
@@ -1128,15 +1277,23 @@ fn check_for_update(app: AppHandle) {
             std::thread::sleep(std::time::Duration::from_secs(8))
         })
         .await;
-        let shared = app.state::<Shared>();
-        if shared.busy.load(Ordering::SeqCst) {
-            return;
-        }
         let Ok(updater) = app.updater() else { return };
         let Ok(Some(update)) = updater.check().await else {
             return;
         };
-        if update.download_and_install(|_, _| {}, || {}).await.is_ok() {
+        let Ok(package) = update.download(|_, _| {}, || {}).await else {
+            return;
+        };
+        // L'installation ferme Medflix et le lecteur : jamais pendant un film.
+        let waiting = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let shared = waiting.state::<Shared>();
+            while shared.busy.load(Ordering::SeqCst) || shared.players.load(Ordering::SeqCst) > 0 {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        })
+        .await;
+        if update.install(package).is_ok() {
             app.restart();
         }
     });
@@ -1149,6 +1306,10 @@ fn main() {
             eprintln!("OneDrive : {e}");
         }
         return;
+    }
+    // Lancé par Medflix lui-même pour lire un film (voir film.rs).
+    if let Some(request) = film::requested() {
+        return film::run(request, BROWSER_ARGS);
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {

@@ -39,6 +39,23 @@ pub fn system() -> Option<PathBuf> {
         .find(|exe| exe.exists())
 }
 
+/// Moteur de lecture utilisable par Medflix : une DLL 64 bits comme lui. Un VLC 32 bits
+/// (fréquent sur les vieux PC) s'ouvre très bien tout seul, mais pas à l'intérieur.
+pub fn has_engine(dir: &Path) -> bool {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let read = std::fs::File::open(dir.join("libvlc.dll")).and_then(|f| f.take(4096).read_to_end(&mut head));
+    read.is_ok() && is_64_bits(&head)
+}
+
+/// En-tête d'un programme Windows : « MZ », puis à l'adresse 0x3C celle de « PE », puis la machine.
+fn is_64_bits(head: &[u8]) -> bool {
+    let Some(at) = head.get(0x3c..0x40).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize) else {
+        return false;
+    };
+    head.starts_with(b"MZ") && head.get(at..at.saturating_add(6)) == Some(b"PE\0\0\x64\x86")
+}
+
 /// « 3.0.24 » → [3, 0, 24] ; None si ce n'est pas un numéro de version.
 fn version(text: &str) -> Option<Vec<u32>> {
     let parts: Option<Vec<u32>> = text.split('.').map(|p| p.parse().ok()).collect();
@@ -304,6 +321,22 @@ mod tests {
         clean(&dir);
         assert!(!dir.join("3.0.24").exists() && dir.join("3.0.25").join("vlc.exe").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn moteur_64_bits_reconnu() {
+        let dll = |machine: [u8; 2]| {
+            let mut d = vec![0u8; 0x100];
+            d[..2].copy_from_slice(b"MZ");
+            d[0x3c] = 0x80;
+            d[0x80..0x84].copy_from_slice(b"PE\0\0");
+            d[0x84..0x86].copy_from_slice(&machine);
+            d
+        };
+        assert!(is_64_bits(&dll([0x64, 0x86])));
+        assert!(!is_64_bits(&dll([0x4c, 0x01])), "32 bits");
+        assert!(!is_64_bits(b"MZ") && !is_64_bits(b"") && !is_64_bits(&[0xff; 0x100]));
+        assert!(!has_engine(Path::new("/nulle/part")));
     }
 
     #[test]
