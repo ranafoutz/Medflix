@@ -5,6 +5,7 @@ mod cloud;
 mod downloads;
 mod film;
 mod find;
+mod keys;
 mod library;
 mod libvlc;
 mod menage;
@@ -858,10 +859,14 @@ fn rehearse(app: AppHandle, film: String) {
         let show = |step: &str| {
             let players = app.state::<Shared>().players.load(Ordering::SeqCst);
             let visible = window(&app).and_then(|w| w.is_visible().ok());
-            println!("essai {step} : visible={visible:?} films={players}");
+            let full = window(&app).and_then(|w| w.is_fullscreen().ok());
+            println!("essai {step} : visible={visible:?} films={players} plein={full:?}");
         };
         pause(5);
         show("avant");
+        // Le robot tape Alt+Entrée à ce moment-là.
+        pause(5);
+        show("raccourci");
         println!("essai premier film : {}", play_inside(&app, &film, &[]));
         pause(3);
         show("pendant");
@@ -1450,6 +1455,13 @@ fn main() {
                 LogicalSize::new(size.width, size.height),
             )?;
             layout(&handle);
+            for page in ["site", "bar"].iter().filter_map(|label| handle.get_webview(label)) {
+                let app = handle.clone();
+                keys::on_alt_enter(&page, move || {
+                    let full = window(&app).and_then(|w| w.is_fullscreen().ok()).unwrap_or(false);
+                    set_fullscreen(&app, !full);
+                });
+            }
             #[cfg(debug_assertions)]
             if let Ok(film) = std::env::var("MEDFLIX_ESSAI_FILM") {
                 rehearse(handle.clone(), film);
