@@ -527,8 +527,9 @@ mod tests {
         assert_eq!(tauri::async_runtime::block_on(crate::vlc::refresh(crate::vlc::SOURCE, &dir, &progress)), Ok(true));
         let engine = crate::vlc::own(&dir).unwrap().1.parent().unwrap().to_path_buf();
         assert!(crate::vlc::has_engine(&engine), "moteur 64 bits");
-        // target/debug/deps/medflix-….exe → target/debug/medflix.exe
-        let app = std::env::current_exe().unwrap().parent().unwrap().with_file_name("medflix.exe");
+        // Fabriqué juste avant par `cargo build`.
+        let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("debug").join("medflix.exe");
+        assert!(app.is_file(), "{} absent", app.display());
         let film = dir.join("L'été à [FR] & co.mkv");
         std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("essais").join("film.mkv"), &film).unwrap();
 
