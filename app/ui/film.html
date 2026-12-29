@@ -163,8 +163,22 @@
     $("resume").classList.toggle("open", performance.now() < resumeUntil && view.resumed > 0);
     $("resume-text").textContent = "Reprise à " + clock(view.resumed);
   }
+  // VLC dit « Track 1 - [French] » ou « Commentaire - [English] » : on garde l'essentiel, en français.
+  const LANGUAGES = { french: "Français", english: "Anglais", spanish: "Espagnol", german: "Allemand", italian: "Italien", portuguese: "Portugais",
+    japanese: "Japonais", korean: "Coréen", chinese: "Chinois", russian: "Russe", arabic: "Arabe", dutch: "Néerlandais", danish: "Danois", swedish: "Suédois",
+    norwegian: "Norvégien", polish: "Polonais", turkish: "Turc", hebrew: "Hébreu", hindi: "Hindi", "undetermined": "Inconnue" };
+  function readable(name) {
+    const [, text, code] = name.match(/^(.*?)(?: - )?(?:\[(.+)\])?$/) || [, name];
+    const language = code && (LANGUAGES[code.toLowerCase()] || code[0].toUpperCase() + code.slice(1));
+    const title = /^(track|piste) \d+$/i.test(text) ? (language ? "" : text.replace(/^track/i, "Piste")) : text;
+    return [language, title].filter(Boolean).join(" · ") || name;
+  }
   function list(id, items, current, none) {
-    const all = none ? [{ id: -1, name: "Aucun" }, ...items] : items;
+    const named = items.map((t) => ({ id: t.id, name: readable(t.name) }));
+    // Deux pistes au même nom : numérotées.
+    const same = (n) => named.filter((t) => t.name === n);
+    const clear = named.map((t) => (same(t.name).length > 1 ? { id: t.id, name: `${t.name} (${same(t.name).indexOf(t) + 1})` } : t));
+    const all = none ? [{ id: -1, name: "Aucun" }, ...clear] : clear;
     const key = JSON.stringify([all, current]);
     const box = $(id);
     if (box.dataset.key === key) return;
