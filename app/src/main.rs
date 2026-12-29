@@ -807,7 +807,7 @@ fn play_inside(app: &AppHandle, file: &str, choice: &[(String, String)]) -> bool
         }
     });
     let started = loop {
-        match lines.recv_timeout(Duration::from_secs(30)) {
+        match lines.recv_timeout(Duration::from_secs(50)) {
             Ok(line) if line == film::STARTED => break true,
             Ok(_) => {}
             Err(_) => break false,

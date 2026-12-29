@@ -59,6 +59,13 @@
   #resume button { padding: 7px 12px; border: 1px solid var(--line); }
   #resume button:hover, #resume button:focus-visible { background: rgba(255, 255, 255, .14); }
 
+  /* Le premier film peut mettre quelques secondes à s'ouvrir. */
+  #wait { position: fixed; left: 50%; top: 50%; width: 120px; height: 2px; margin-left: -60px; background: var(--line); overflow: hidden; opacity: 0; animation: appear .4s 1s forwards; }
+  #wait::after { content: ""; position: absolute; inset: 0; background: var(--ink); animation: slide 1.6s ease-in-out infinite; }
+  .ready #wait { display: none; }
+  @keyframes appear { to { opacity: 1; } }
+  @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+
   /* En fenêtre : bords pour changer la taille. */
   .edge { position: fixed; display: none; }
   .windowed .edge { display: block; }
@@ -66,6 +73,7 @@
 </head>
 <body class="idle">
   <div id="stage"></div>
+  <div id="wait" role="status" aria-label="Ouverture du film"></div>
 
   <header class="fade" id="top">
     <h1 id="title"></h1>
@@ -203,6 +211,7 @@
       view = await call("film_state");
       if (target !== null && !dragging && Math.abs(view.time - target) < 1500) target = null;
       if (first && view.ready) {
+        document.body.classList.add("ready");
         if (view.resumed > 0) resumeUntil = performance.now() + 9000;
         wake();
       }

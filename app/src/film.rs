@@ -25,7 +25,8 @@ pub const STOP: &str = "stop";
 /// Le film n'a pas pu démarrer ici : Medflix l'ouvre dans VLC.
 const CANNOT_PLAY: i32 = 3;
 /// Au-delà, on laisse la main à VLC.
-const START_LIMIT: Duration = Duration::from_secs(20);
+/// Le tout premier film est lent sur un vieux PC (moteur lu sur le disque, antivirus).
+const START_LIMIT: Duration = Duration::from_secs(40);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -134,6 +135,10 @@ struct View {
 #[tauri::command(async)]
 fn film_state(app: AppHandle, film: State<Arc<Film>>) -> View {
     film.controls.store(true, Ordering::SeqCst);
+    look(&app, &film)
+}
+
+fn look(app: &AppHandle, film: &Film) -> View {
     let fullscreen = app.get_window("film").and_then(|w| w.is_fullscreen().ok()).unwrap_or(false);
     let p = film.player.get();
     View {
@@ -367,12 +372,21 @@ pub fn run(request: Request, browser_args: &'static str) {
                 .background_color(Color(0, 0, 0, 255))
                 .inner_size(1280.0, 720.0)
                 .min_inner_size(480.0, 270.0)
-                .fullscreen(film.request.fullscreen)
                 .visible(false)
                 .build()?;
-            if let Some([x, y, width, height]) = film.request.rect.filter(|_| !film.request.fullscreen) {
+            // En plein écran, c'est la taille retrouvée en le quittant : les trois quarts de l'écran, au centre.
+            let screen = window.current_monitor()?.or(window.primary_monitor()?).map(|m| {
+                let (at, size) = (m.position(), m.size());
+                let (width, height) = (size.width as i32 * 3 / 4, size.height as i32 * 3 / 4);
+                [at.x + size.width as i32 / 8, at.y + size.height as i32 / 8, width, height]
+            });
+            let place = if film.request.fullscreen { screen } else { film.request.rect.or(screen) };
+            if let Some([x, y, width, height]) = place {
                 window.set_position(PhysicalPosition::new(x, y))?;
                 window.set_size(PhysicalSize::new(width.max(480) as u32, height.max(270) as u32))?;
+            }
+            if film.request.fullscreen {
+                window.set_fullscreen(true)?;
             }
             window.show()?;
             let controls = WebviewWindowBuilder::new(app, "commandes", WebviewUrl::App("film.html".into()))
@@ -423,6 +437,12 @@ pub fn run(request: Request, browser_args: &'static str) {
                 for line in std::io::stdin().lock().lines().map_while(Result::ok) {
                     if line.trim() == STOP {
                         close(&handle, &handle.state::<Arc<Film>>(), 0);
+                    }
+                    // Essais automatiques seulement : où en est le lecteur ?
+                    #[cfg(debug_assertions)]
+                    if line.trim() == "etat" {
+                        let view = look(&handle, &handle.state::<Arc<Film>>());
+                        say(&serde_json::to_string(&view).unwrap_or_default());
                     }
                 }
             });
@@ -496,22 +516,67 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    /// Photo de l'écran, déposée dans `essais/captures` (lue ensuite sur la branche d'essai).
+    /// Souris, clavier et photos de l'écran, par un seul PowerShell gardé ouvert.
     #[cfg(windows)]
-    fn capture(name: &str) {
-        let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("essais").join("captures");
-        std::fs::create_dir_all(&out).unwrap();
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
-             $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; \
-             $i = New-Object Drawing.Bitmap $b.Width, $b.Height; \
-             $g = [Drawing.Graphics]::FromImage($i); \
-             $g.CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size); \
-             $i.Save('{}', [Drawing.Imaging.ImageFormat]::Png)",
-            out.join(format!("{name}.png")).display()
-        );
-        let done = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).status();
-        println!("capture {name} : {done:?}");
+    struct Robot {
+        input: std::process::ChildStdin,
+        answers: std::sync::mpsc::Receiver<String>,
+    }
+
+    #[cfg(windows)]
+    impl Robot {
+        fn new() -> Self {
+            use std::process::{Command, Stdio};
+            let mut shell = Command::new("powershell")
+                .args(["-NoProfile", "-Command", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut robot = Robot { answers: lines_of(shell.stdout.take().unwrap()), input: shell.stdin.take().unwrap() };
+            robot.run("Add-Type -AssemblyName System.Windows.Forms,System.Drawing");
+            robot.run("Add-Type -Name M -Namespace W -MemberDefinition '[DllImport(\"user32.dll\")] public static extern void mouse_event(uint f, int x, int y, uint d, int e);'");
+            robot
+        }
+        fn run(&mut self, command: &str) {
+            writeln!(self.input, "{command}; Write-Output 'fait'").unwrap();
+            while self.answers.recv_timeout(Duration::from_secs(60)).expect("PowerShell répond") != "fait" {}
+        }
+        fn keys(&mut self, keys: &str) {
+            self.run(&format!("[System.Windows.Forms.SendKeys]::SendWait('{keys}')"));
+        }
+        fn mouse(&mut self, x: i32, y: i32) {
+            // Deux mouvements : la page ignore une souris qui n'a pas bougé.
+            for (x, y) in [(x - 7, y - 5), (x, y)] {
+                self.run(&format!("[System.Windows.Forms.Cursor]::Position = New-Object Drawing.Point {x},{y}"));
+                self.run("[W.M]::mouse_event(1, 1, 0, 0, 0)");
+            }
+        }
+        fn click(&mut self) {
+            self.run("[W.M]::mouse_event(2, 0, 0, 0, 0); [W.M]::mouse_event(4, 0, 0, 0, 0)");
+        }
+        /// Déposée dans `essais/captures`, puis sur la branche d'essai.
+        fn photo(&mut self, name: &str) {
+            let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("essais").join("captures");
+            std::fs::create_dir_all(&out).unwrap();
+            self.run(&format!(
+                "$b = [System.Windows.Forms.SystemInformation]::VirtualScreen; $i = New-Object Drawing.Bitmap $b.Width, $b.Height; \
+                 [Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size); \
+                 $i.Save('{}', [Drawing.Imaging.ImageFormat]::Png)",
+                out.join(format!("{name}.png")).display()
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    fn lines_of(output: std::process::ChildStdout) -> std::sync::mpsc::Receiver<String> {
+        let (tell, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(output).lines().map_while(Result::ok) {
+                let _ = tell.send(line);
+            }
+        });
+        lines
     }
 
     /// Vrai moteur VLC, vrai Windows : lancé par GitHub après `cargo build`.
@@ -532,56 +597,104 @@ mod tests {
         assert!(app.is_file(), "{} absent", app.display());
         let film = dir.join("L'été à [FR] & co.mkv");
         std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("essais").join("film.mkv"), &film).unwrap();
+        let nap = |ms| std::thread::sleep(Duration::from_millis(ms));
 
-        let mut problems = Vec::new();
-        for (name, fullscreen, rect) in [("plein-ecran", true, None), ("fenetre", false, Some([80, 60, 800, 520]))] {
-            let request = Request {
-                file: film.to_string_lossy().into_owned(),
-                title: "L'été, essai".into(),
-                engine: engine.clone(),
-                options: Vec::new(),
-                no_subtitles: false,
-                rect,
-                fullscreen,
-                memory: dir.join("lecteur.json"),
-            };
-            let begun = Instant::now();
-            let mut child = Command::new(&app)
-                .arg(format!("{ARG}{}", serde_json::to_string(&request).unwrap()))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let (tell, lines) = std::sync::mpsc::channel();
-            let output = child.stdout.take().unwrap();
-            std::thread::spawn(move || {
-                for line in std::io::BufReader::new(output).lines().map_while(Result::ok) {
-                    let _ = tell.send(line);
+        let mut robot = Robot::new();
+        let request = Request {
+            file: film.to_string_lossy().into_owned(),
+            title: "L'été, essai".into(),
+            engine: engine.clone(),
+            options: Vec::new(),
+            no_subtitles: false,
+            rect: Some([80, 60, 800, 520]),
+            fullscreen: true,
+            memory: dir.join("lecteur.json"),
+        };
+        let begun = Instant::now();
+        let mut child = Command::new(&app)
+            .arg(format!("{ARG}{}", serde_json::to_string(&request).unwrap()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = lines_of(child.stdout.take().unwrap());
+        let mut input = child.stdin.take().unwrap();
+        assert_eq!(lines.recv_timeout(Duration::from_secs(60)).as_deref(), Ok(STARTED));
+        println!("::notice::lecteur intégré : film à l'écran en {} ms", begun.elapsed().as_millis());
+
+        // Chaque geste, puis ce que le lecteur en dit.
+        let mut report = Vec::new();
+        let mut look = |step: &str, good: &dyn Fn(&serde_json::Value) -> bool| {
+            writeln!(input, "etat").unwrap();
+            let line = lines.recv_timeout(Duration::from_secs(10)).unwrap_or_default();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+            let ok = good(&v);
+            report.push(format!(
+                "{} {step} (lecture={} temps={} plein={} langue={} sous-titres={} volume={})",
+                if ok { "OK" } else { "RATE" }, v["playing"], v["time"], v["fullscreen"], v["audio"], v["subtitles"], v["volume"]
+            ));
+            v["time"].as_i64().unwrap_or(0)
+        };
+        nap(1000);
+        robot.mouse(512, 300);
+        nap(500);
+        robot.photo("1-plein-ecran-boutons");
+        look("démarre", &|v| v["playing"] == true && v["fullscreen"] == true);
+        robot.keys(" ");
+        nap(700);
+        let paused = look("espace met en pause", &|v| v["playing"] == false);
+        nap(1200);
+        look("reste en pause", &|v| v["time"] == paused);
+        robot.keys(" ");
+        nap(500);
+        robot.keys("{RIGHT}");
+        nap(1200);
+        look("flèche avance de 10 s", &|v| v["playing"] == true && v["time"].as_i64().unwrap_or(0) > paused + 10_000);
+        robot.mouse(512, 300);
+        robot.click();
+        nap(900);
+        look("clic sur l'image met en pause", &|v| v["playing"] == false);
+        robot.click();
+        nap(900);
+        look("second clic relance", &|v| v["playing"] == true);
+        // Le bouton des langues est le deuxième en partant de la droite.
+        robot.mouse(1024 - 28 - 46 - 20, 768 - 22 - 26);
+        robot.click();
+        nap(600);
+        robot.photo("2-plein-ecran-menu");
+        robot.keys("{ESC}");
+        nap(500);
+        look("échap ferme le menu", &|v| v["fullscreen"] == true);
+        robot.keys("{ESC}");
+        nap(1200);
+        look("échap passe en fenêtre", &|v| v["fullscreen"] == false && v["playing"] == true);
+        robot.photo("3-fenetre");
+        robot.keys("{F11}");
+        nap(1200);
+        look("F11 remet le plein écran", &|v| v["fullscreen"] == true);
+        robot.keys("%{ENTER}");
+        nap(1200);
+        look("Alt+Entrée repasse en fenêtre", &|v| v["fullscreen"] == false);
+        robot.keys("{F11}");
+        nap(1000);
+        nap(3500);
+        robot.photo("4-plein-ecran-sans-boutons");
+        robot.mouse(1024 - 28 - 20, 22 + 20);
+        nap(300);
+        let asked = Instant::now();
+        robot.click();
+        let status = loop {
+            match child.try_wait().unwrap() {
+                Some(s) => break s.code(),
+                None if asked.elapsed() > Duration::from_secs(10) => {
+                    let _ = child.kill();
+                    break None;
                 }
-            });
-            let first = lines.recv_timeout(Duration::from_secs(40));
-            let started = begun.elapsed().as_millis();
-            std::thread::sleep(Duration::from_millis(1500));
-            capture(&format!("{name}-boutons"));
-            std::thread::sleep(Duration::from_secs(5));
-            capture(&format!("{name}-image"));
-            let _ = writeln!(child.stdin.take().unwrap(), "{STOP}");
-            let asked = Instant::now();
-            let status = loop {
-                match child.try_wait().unwrap() {
-                    Some(s) => break s.code(),
-                    None if asked.elapsed() > Duration::from_secs(10) => {
-                        let _ = child.kill();
-                        break None;
-                    }
-                    None => std::thread::sleep(Duration::from_millis(50)),
-                }
-            };
-            println!("::notice::lecteur intégré, {name} : {first:?} en {started} ms, arrêt en {} ms, code {status:?}", asked.elapsed().as_millis());
-            if first.as_deref() != Ok(STARTED) || status != Some(0) {
-                problems.push(name);
+                None => nap(50),
             }
-        }
+        };
+        report.push(format!("{} croix ferme ({} ms)", if status == Some(0) { "OK" } else { "RATE" }, asked.elapsed().as_millis()));
+        println!("::notice::gestes : {}", report.join(" | "));
 
         // Medflix entier : ouvre un film, puis un autre, puis revient.
         let output = Command::new(&app)
@@ -596,7 +709,8 @@ mod tests {
             "essai second film : true", "essai pendant le second : visible=Some(false) films=1",
             "essai après : visible=Some(true) films=0", "essai fichier absent : false", "essai fin : visible=Some(true) films=0",
         ];
-        problems.extend(expected.into_iter().filter(|e| !said.contains(e)));
+        let mut problems: Vec<String> = report.into_iter().filter(|r| r.starts_with("RATE")).collect();
+        problems.extend(expected.iter().filter(|e| !said.contains(**e)).map(|e| e.to_string()));
         assert!(problems.is_empty(), "{problems:?}");
     }
 
