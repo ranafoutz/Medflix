@@ -7,9 +7,11 @@ Il remplace l'ancienne version Electron (0.14.0). L'installateur passe d'environ
 
 ## Ce que fait le logiciel
 
-- **Lecture dans VLC** : un clic sur « Ouvrir dans VLC », ou sur l'affiche d'une fiche, lance le film en plein écran.
+- **Lecture dans Medflix** : un clic sur le bouton de lecture, ou sur l'affiche d'une fiche, lance le film dans la fenêtre
+  de Medflix, avec ses propres boutons (pause, avance, langue, sous-titres, volume, reprise là où on s'était arrêté).
+  L'image vient du moteur de VLC (libvlc). S'il ne peut pas démarrer, le film s'ouvre dans VLC comme avant.
   Si VLC n'est pas installé, Medflix en prend une copie « portable » sur videolan.org, la vérifie et la garde à jour
-  tout seul (un VLC déjà installé n'est jamais touché). En dernier recours, c'est le lecteur Windows qui s'ouvre. Medflix s'efface pendant la lecture et revient à la fin.
+  tout seul (un VLC déjà installé n'est jamais touché). En dernier recours, c'est le lecteur Windows qui s'ouvre. Medflix s'efface pendant la lecture dans VLC et revient à la fin.
 - **Sécurité** : seules les vidéos du dossier choisi sur le PC peuvent être ouvertes. Le site n'est jamais cru sur parole.
 - **Dossier des films trouvé tout seul** : au premier lancement, ou si le disque a changé, Medflix cherche les films du
   catalogue sur le PC, dans OneDrive et sur les disques branchés, puis demande juste « C'est bien ça ? ».
@@ -63,9 +65,14 @@ cargo test
 tauri build
 ```
 
+Pour essayer sur un vrai Windows sans rien publier : envoyer une branche `essai-…`. Le robot fabrique, teste, et ajoute à la
+branche des photos de l'écran (`app/essais/captures`).
+
 ## Organisation
 
 - `app/src/main.rs` : fenêtre, lecture, dialogues, téléchargement OneDrive.
+- `app/src/film.rs` : lecteur intégré, un processus à part (`medflix.exe --film=…`) ; `app/ui/film.html` : ses boutons.
+- `app/src/libvlc.rs` : accès au moteur de VLC, chargé à la demande.
 - `app/src/paths.rs` : contrôle des liens `vlc://` et des chemins (tests compris).
 - `app/src/find.rs` : recherche d'un film par son nom.
 - `app/src/cloud.rs` : fichiers OneDrive.

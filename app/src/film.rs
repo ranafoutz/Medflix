@@ -496,6 +496,109 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// Photo de l'écran, déposée dans `essais/captures` (lue ensuite sur la branche d'essai).
+    #[cfg(windows)]
+    fn capture(name: &str) {
+        let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("essais").join("captures");
+        std::fs::create_dir_all(&out).unwrap();
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+             $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; \
+             $i = New-Object Drawing.Bitmap $b.Width, $b.Height; \
+             $g = [Drawing.Graphics]::FromImage($i); \
+             $g.CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size); \
+             $i.Save('{}', [Drawing.Imaging.ImageFormat]::Png)",
+            out.join(format!("{name}.png")).display()
+        );
+        let done = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).status();
+        println!("capture {name} : {done:?}");
+    }
+
+    /// Vrai moteur VLC, vrai Windows : lancé par GitHub après `cargo build`.
+    #[test]
+    #[ignore = "télécharge VLC et ouvre des fenêtres"]
+    #[cfg(windows)]
+    fn vrai_film_dans_medflix() {
+        use std::process::{Command, Stdio};
+        let dir = std::env::temp_dir().join("medflix-essai-film");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let progress = crate::vlc::Progress::default();
+        assert_eq!(tauri::async_runtime::block_on(crate::vlc::refresh(crate::vlc::SOURCE, &dir, &progress)), Ok(true));
+        let engine = crate::vlc::own(&dir).unwrap().1.parent().unwrap().to_path_buf();
+        assert!(crate::vlc::has_engine(&engine), "moteur 64 bits");
+        // target/debug/deps/medflix-….exe → target/debug/medflix.exe
+        let app = std::env::current_exe().unwrap().parent().unwrap().with_file_name("medflix.exe");
+        let film = dir.join("L'été à [FR] & co.mkv");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("essais").join("film.mkv"), &film).unwrap();
+
+        let mut problems = Vec::new();
+        for (name, fullscreen, rect) in [("plein-ecran", true, None), ("fenetre", false, Some([80, 60, 800, 520]))] {
+            let request = Request {
+                file: film.to_string_lossy().into_owned(),
+                title: "L'été, essai".into(),
+                engine: engine.clone(),
+                options: Vec::new(),
+                no_subtitles: false,
+                rect,
+                fullscreen,
+                memory: dir.join("lecteur.json"),
+            };
+            let begun = Instant::now();
+            let mut child = Command::new(&app)
+                .arg(format!("{ARG}{}", serde_json::to_string(&request).unwrap()))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let (tell, lines) = std::sync::mpsc::channel();
+            let output = child.stdout.take().unwrap();
+            std::thread::spawn(move || {
+                for line in std::io::BufReader::new(output).lines().map_while(Result::ok) {
+                    let _ = tell.send(line);
+                }
+            });
+            let first = lines.recv_timeout(Duration::from_secs(40));
+            let started = begun.elapsed().as_millis();
+            std::thread::sleep(Duration::from_millis(1500));
+            capture(&format!("{name}-boutons"));
+            std::thread::sleep(Duration::from_secs(5));
+            capture(&format!("{name}-image"));
+            let _ = writeln!(child.stdin.take().unwrap(), "{STOP}");
+            let asked = Instant::now();
+            let status = loop {
+                match child.try_wait().unwrap() {
+                    Some(s) => break s.code(),
+                    None if asked.elapsed() > Duration::from_secs(10) => {
+                        let _ = child.kill();
+                        break None;
+                    }
+                    None => std::thread::sleep(Duration::from_millis(50)),
+                }
+            };
+            println!("::notice::lecteur intégré, {name} : {first:?} en {started} ms, arrêt en {} ms, code {status:?}", asked.elapsed().as_millis());
+            if first.as_deref() != Ok(STARTED) || status != Some(0) {
+                problems.push(name);
+            }
+        }
+
+        // Medflix entier : ouvre un film, puis un autre, puis revient.
+        let output = Command::new(&app)
+            .env("MEDFLIX_ESSAI_MOTEUR", &engine)
+            .env("MEDFLIX_ESSAI_FILM", &film)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout).replace('\n', " | ").replace('\r', "");
+        println!("::notice::enchaînement : {said}");
+        let expected = [
+            "essai premier film : true", "essai pendant : visible=Some(false) films=1",
+            "essai second film : true", "essai pendant le second : visible=Some(false) films=1",
+            "essai après : visible=Some(true) films=0", "essai fichier absent : false", "essai fin : visible=Some(true) films=0",
+        ];
+        problems.extend(expected.into_iter().filter(|e| !said.contains(e)));
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
     #[test]
     fn demande_transmise_telle_quelle() {
         let r = Request {

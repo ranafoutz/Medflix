@@ -737,6 +737,10 @@ fn system_engine() -> Option<PathBuf> {
 }
 
 fn engine(app: &AppHandle) -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("MEDFLIX_ESSAI_MOTEUR") {
+        return Some(dir.into());
+    }
     system_engine().or_else(|| {
         let (_, exe) = vlc::own(&player_dir(app)?)?;
         let dir = exe.parent()?.to_path_buf();
@@ -843,6 +847,34 @@ fn play_inside(app: &AppHandle, file: &str, choice: &[(String, String)]) -> bool
         }
     });
     true
+}
+
+/// Essais automatiques (jamais dans la version publiée) : enchaîne deux films comme le
+/// ferait la télécommande et dit à chaque étape si la fenêtre de Medflix est visible.
+#[cfg(debug_assertions)]
+fn rehearse(app: AppHandle, film: String) {
+    std::thread::spawn(move || {
+        let pause = |s| std::thread::sleep(Duration::from_secs(s));
+        let show = |step: &str| {
+            let players = app.state::<Shared>().players.load(Ordering::SeqCst);
+            let visible = window(&app).and_then(|w| w.is_visible().ok());
+            println!("essai {step} : visible={visible:?} films={players}");
+        };
+        pause(5);
+        show("avant");
+        println!("essai premier film : {}", play_inside(&app, &film, &[]));
+        pause(3);
+        show("pendant");
+        println!("essai second film : {}", play_inside(&app, &film, &[]));
+        pause(3);
+        show("pendant le second");
+        stop_film(&app);
+        pause(1);
+        show("après");
+        println!("essai fichier absent : {}", play_inside(&app, "Z:\\rien.mkv", &[]));
+        show("fin");
+        app.exit(0);
+    });
 }
 
 /// Un autre film est demandé (télécommande) : celui en cours note où il en est et se ferme.
@@ -1418,6 +1450,10 @@ fn main() {
                 LogicalSize::new(size.width, size.height),
             )?;
             layout(&handle);
+            #[cfg(debug_assertions)]
+            if let Ok(film) = std::env::var("MEDFLIX_ESSAI_FILM") {
+                rehearse(handle.clone(), film);
+            }
             let resized = handle.clone();
             win.on_window_event(move |event| {
                 if matches!(
