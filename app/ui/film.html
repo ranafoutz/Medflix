@@ -59,6 +59,21 @@
   #resume button { padding: 7px 12px; border: 1px solid var(--line); }
   #resume button:hover, #resume button:focus-visible { background: rgba(255, 255, 255, .14); }
 
+  /* Épisode suivant : proposé pendant le générique, puis seul à l'écran. */
+  #following { position: fixed; right: 28px; bottom: 122px; display: none; width: 300px; box-sizing: border-box; padding: 16px 18px 18px;
+    background: rgba(8, 8, 10, .92); border: 1px solid var(--line); }
+  #following.open { display: block; }
+  #following h2 { margin: 0; font-size: 10px; font-weight: 400; letter-spacing: .18em; text-transform: uppercase; color: var(--dim); }
+  #following p { margin: 8px 0 14px; font-size: 15px; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+  #following .row { margin: 0; gap: 10px; }
+  #following .row button { padding: 9px 16px; border: 1px solid var(--line); }
+  #following .row button:hover, #following .row button:focus-visible { background: rgba(255, 255, 255, .14); }
+  #following #go { flex: 1; background: var(--ink); color: #000; border-color: transparent; }
+  #following #go:hover, #following #go:focus-visible { background: #fff; }
+  .ended footer, .ended #minimize { display: none; }
+  .ended #stage { background: rgba(0, 0, 0, .7); }
+  .ended #following { right: auto; bottom: auto; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 360px; }
+
   /* Le premier film peut mettre quelques secondes à s'ouvrir. */
   #wait { position: fixed; left: 50%; top: 50%; width: 120px; height: 2px; margin-left: -60px; background: var(--line); overflow: hidden; opacity: 0; animation: appear .4s 1s forwards; }
   #wait::after { content: ""; position: absolute; inset: 0; background: var(--ink); animation: slide 1.6s ease-in-out infinite; }
@@ -98,6 +113,9 @@
 
   <div id="menu" class="fade"><div><h2>Langue</h2><div id="audio"></div></div><div><h2>Sous-titres</h2><div id="subs"></div></div></div>
   <div id="resume" class="fade"><span id="resume-text"></span><button id="restart">Depuis le début</button></div>
+
+  <div id="following" role="dialog" aria-label="Épisode suivant"><h2>Épisode suivant</h2><p id="following-title"></p>
+    <div class="row"><button id="go">Lire</button><button id="no">Non merci</button></div></div>
 
   <div class="edge" data-edge="North" style="inset:0 0 auto 0;height:5px;cursor:ns-resize"></div>
   <div class="edge" data-edge="South" style="inset:auto 0 0 0;height:5px;cursor:ns-resize"></div>
@@ -170,7 +188,16 @@
     list("subs", view.subtitle_list, view.subtitles, true);
     $("resume").classList.toggle("open", performance.now() < resumeUntil && view.resumed > 0);
     $("resume-text").textContent = "Reprise à " + clock(view.resumed);
+    // Les 40 dernières secondes (moins pour un épisode court), puis une fois fini.
+    const left = view.length - at;
+    const offer = !!view.next && view.ready && (view.ended || (view.length > 0 && left < Math.min(40000, view.length / 10) && !menuOpen()));
+    const box = $("following");
+    if (view.next) $("following-title").textContent = view.next;
+    document.body.classList.toggle("ended", !!view.ended);
+    if (offer !== box.classList.contains("open")) box.classList.toggle("open", offer);
+    if (view.ended && offer && !finished) { finished = true; showMenu(false); $("go").focus(); }
   }
+  let finished = false;
   // VLC dit « Track 1 - [French] » ou « Commentaire - [English] » : on garde l'essentiel, en français.
   const LANGUAGES = { french: "Français", english: "Anglais", spanish: "Espagnol", german: "Allemand", italian: "Italien", portuguese: "Portugais",
     japanese: "Japonais", korean: "Coréen", chinese: "Chinois", russian: "Russe", arabic: "Arabe", dutch: "Néerlandais", danish: "Danois", swedish: "Suédois",
@@ -253,11 +280,14 @@
   $("minimize").onclick = () => act("minimize");
   $("close").onclick = () => act("close");
   $("restart").onclick = () => go(0);
+  $("go").onclick = () => act("next");
+  $("no").onclick = () => { if (view) view.next = null; draw(); act("no-next").then(refresh); };
 
   // Un clic sur l'image : pause. Deux clics : plein écran (sans mettre en pause au passage).
   let clickTimer = 0;
   $("stage").addEventListener("click", (e) => {
     if (menuOpen()) return showMenu(false);
+    if (view?.ended) return;
     clearTimeout(clickTimer);
     if (e.detail > 1) return;
     clickTimer = setTimeout(toggle, 230);
@@ -290,6 +320,13 @@
     const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     if (key === "F11" || key === "f" || (key === "Enter" && e.altKey)) { e.preventDefault(); if (!e.repeat) fullscreen(); return; }
     if (key === "Enter" && onButton) return wake();
+    // Épisode fini : Entrée ou Espace lance le suivant, Échap revient à Medflix.
+    if (view?.ended) {
+      if (key === "Enter" || key === " ") { e.preventDefault(); if (!e.repeat) (onButton ?? $("go")).click(); }
+      else if (key === "Escape") { e.preventDefault(); act("close"); }
+      else if (key.startsWith("Arrow")) { e.preventDefault(); (document.activeElement === $("go") ? $("no") : $("go")).focus(); }
+      return;
+    }
     const keys = {
       " ": () => !e.repeat && toggle(), MediaPlayPause: () => !e.repeat && toggle(),
       ArrowLeft: () => go(here() - 10000), ArrowRight: () => go(here() + 10000),

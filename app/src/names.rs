@@ -128,6 +128,23 @@ fn episode_of(token: &str) -> Option<String> {
     Some(format!("S{season:02}{}", eps.concat()))
 }
 
+/// Ce qui précède le numéro, puis saison, premier et dernier épisode :
+/// « Série.S01E05E06.mkv » → (« Série. », 1, 5, 6).
+pub fn episode_number(name: &str) -> Option<(&str, u32, u32, u32)> {
+    let mut at = 0;
+    for token in name.split(|c: char| c.is_whitespace() || "._-[]()".contains(c)) {
+        if let Some(found) = episode_of(token) {
+            let mut parts = found[1..].split('E').filter_map(|n| n.parse().ok());
+            let (season, first) = (parts.next()?, parts.next()?);
+            return Some((&name[..at], season, first, parts.next_back().unwrap_or(first)));
+        }
+        // Le séparateur qui suit peut occuper plusieurs octets (espace insécable).
+        at += token.len();
+        at += name[at..].chars().next().map_or(0, char::len_utf8);
+    }
+    None
+}
+
 fn split_ext(name: &str) -> (&str, &str) {
     match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem, ext),

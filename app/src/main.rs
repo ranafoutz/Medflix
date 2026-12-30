@@ -10,6 +10,7 @@ mod libvlc;
 mod menage;
 mod names;
 mod net;
+mod next;
 mod onedrive;
 mod paths;
 mod tracks;
@@ -475,6 +476,10 @@ fn wait_for_player(app: &AppHandle, file: &str) -> Result<Option<(PathBuf, &'sta
     if let Some(player) = find_vlc(app) {
         return Ok(Some(player));
     }
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MEDFLIX_ESSAI_MOTEUR").is_some() {
+        return Ok(None);
+    }
     let worker = {
         let app = app.clone();
         std::thread::spawn(move || refresh_player(&app))
@@ -771,8 +776,15 @@ fn engine(app: &AppHandle) -> Option<PathBuf> {
     })
 }
 
+/// L'épisode suivant : son fichier, et la langue demandée au départ.
+struct Following {
+    file: String,
+    title: String,
+    asked: tracks::Pairs,
+}
+
 /// Lit le film dans Medflix (voir film.rs). Faux : rien n'est à l'écran, à ouvrir dans VLC.
-fn play_inside(app: &AppHandle, file: &str, choice: &[(String, String)]) -> bool {
+fn play_inside(app: &AppHandle, file: &str, choice: &[(String, String)], following: Option<Following>) -> bool {
     let (Some(engine), Some(w)) = (engine(app), window(app)) else {
         return false;
     };
@@ -802,6 +814,7 @@ fn play_inside(app: &AppHandle, file: &str, choice: &[(String, String)]) -> bool
         },
         fullscreen: w.is_fullscreen().unwrap_or(true),
         memory,
+        next: following.as_ref().map(|f| f.title.clone()),
     };
     let Ok(request) = serde_json::to_string(&request) else {
         return false;
@@ -848,14 +861,25 @@ fn play_inside(app: &AppHandle, file: &str, choice: &[(String, String)]) -> bool
     // Le film est exactement par-dessus : Medflix peut disparaître sans que rien ne clignote.
     let _ = w.hide();
     let app = app.clone();
+    let file = file.to_string();
     std::thread::spawn(move || {
+        let mut next = None;
         while let Ok(line) = lines.recv() {
             if line == film::FINISHED {
                 break;
             }
+            if let Some(kept) = line.strip_prefix(film::NEXT) {
+                next = serde_json::from_str::<film::Kept>(kept).ok();
+            }
         }
         let shared = app.state::<Shared>();
         *shared.film.lock().unwrap() = None;
+        // Un autre film vient d'être lancé (télécommande) : il passe devant.
+        let next = next.zip(following).filter(|_| !shared.busy.swap(true, Ordering::SeqCst));
+        if let Some((_, following)) = &next {
+            // Le suivi couvre la page avant qu'elle ne réapparaisse.
+            Loading::start(&app, &following.file).tick(None, "Épisode suivant");
+        }
         // De retour sous le film avant qu'il disparaisse (ou tout de suite s'il a planté).
         if let Some(w) = window(&app) {
             let _ = w.show();
@@ -868,8 +892,24 @@ fn play_inside(app: &AppHandle, file: &str, choice: &[(String, String)]) -> bool
         if let Some(page) = site(&app) {
             let _ = page.set_focus();
         }
+        if let Some((kept, following)) = next {
+            play_next(&app, &file, kept, following);
+        }
     });
     true
+}
+
+/// L'épisode suivant, dans la langue et avec les sous-titres de celui qui finit.
+/// `busy` est déjà pris.
+fn play_next(app: &AppHandle, before: &str, kept: film::Kept, following: Following) {
+    let choice = tracks::by_language(&tracks::read(before), &following.asked, kept.audio, kept.subtitles);
+    let series = following.asked.iter().filter(|(k, _)| k == "ep").cloned();
+    let result = open_file(app, &following.file, &choice.into_iter().chain(series).collect());
+    in_page(app, "end()");
+    app.state::<Shared>().busy.store(false, Ordering::SeqCst);
+    if let Err(message) = result {
+        eprintln!("Épisode suivant : {message}");
+    }
 }
 
 /// Essais automatiques (jamais dans la version publiée) : enchaîne deux films comme le
@@ -891,16 +931,34 @@ fn rehearse(app: AppHandle, film: String) {
             pause(4);
             show(step);
         }
-        println!("essai premier film : {}", play_inside(&app, &film, &[]));
+        println!("essai premier film : {}", play_inside(&app, &film, &[], None));
         pause(3);
         show("pendant");
-        println!("essai second film : {}", play_inside(&app, &film, &[]));
+        println!("essai second film : {}", play_inside(&app, &film, &[], None));
         pause(3);
         show("pendant le second");
         stop_film(&app);
         pause(1);
         show("après");
-        println!("essai fichier absent : {}", play_inside(&app, "Z:\\rien.mkv", &[]));
+        // Le robot va au bout de l'épisode, accepte le suivant, puis le ferme.
+        if let Ok(folder) = std::env::var("MEDFLIX_ESSAI_SERIE") {
+            write_root(&app, &folder);
+            let first = std::path::Path::new(&folder).join("Essai S01E01.mkv").to_string_lossy().into_owned();
+            let asked: tracks::Pairs = [("al", "en"), ("sl", "fr"), ("ep", "1")].map(|(k, v)| (k.into(), v.into())).into();
+            println!("essai épisode : {:?}", open_file(&app, &first, &asked));
+            let shared = app.state::<Shared>();
+            let idle = || shared.players.load(Ordering::SeqCst) == 0 && !shared.busy.load(Ordering::SeqCst);
+            let mut quiet = 0;
+            for _ in 0..600 {
+                quiet = if idle() { quiet + 1 } else { 0 };
+                if quiet > 10 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            show("série finie");
+        }
+        println!("essai fichier absent : {}", play_inside(&app, "Z:\\rien.mkv", &[], None));
         show("fin");
         app.exit(0);
     });
@@ -949,31 +1007,46 @@ fn play_inner(app: &AppHandle, url: &str) -> Result<(), &'static str> {
     let Some(file) = locate(app, &root, wanted.as_deref(), &name, true) else {
         return Err("Film introuvable sur le PC (ou choix annulé).");
     };
-    if cloud::is_online_only(&file) {
-        match download_with_progress(app, &file) {
+    open_file(app, &file, &choice)
+}
+
+/// Télécharge si besoin, choisit les pistes et lance la lecture.
+fn open_file(app: &AppHandle, file: &str, asked: &tracks::Pairs) -> Result<(), &'static str> {
+    if cloud::is_online_only(file) {
+        match download_with_progress(app, file) {
             Download::Ready => {}
             Download::Cancelled => return Err("Téléchargement annulé."),
             Download::Failed => return Err("Le téléchargement OneDrive n'a pas abouti."),
         }
     }
-    let Ok(player) = wait_for_player(app, &file) else {
+    let Ok(player) = wait_for_player(app, file) else {
         return Err("Lecture annulée.");
     };
-    if play_inside(app, &file, &choice) {
+    // Le fichier est là : ses vraies pistes, plutôt que la première de la bonne langue.
+    let choice = tracks::resolve(&tracks::read(file), asked);
+    let series = asked.iter().any(|(k, v)| k == "ep" && v == "1");
+    let following = read_root(app).and_then(|root| next::after(&root, file, series)).map(|next| Following {
+        title: next::title(&next),
+        file: next,
+        asked: asked.clone(),
+    });
+    if play_inside(app, file, &choice, following) {
+        #[cfg(debug_assertions)]
+        println!("essai à l'écran : {} {choice:?}", next::title(file));
         return Ok(());
     }
     step_aside(app);
     // Pas de VLC (hors connexion au premier film, par exemple) : le lecteur de Windows.
     let Some((vlc, own_args)) = player else {
-        open_with_default(app, &file);
+        open_with_default(app, file);
         return Ok(());
     };
     // Instance dédiée : sa fermeture signale la fin de la lecture.
     match Command::new(vlc)
         .args(["--no-one-instance", "--fullscreen", "--play-and-exit"])
         .args(own_args)
-        .args(track_args(&file, &choice))
-        .arg(&file)
+        .args(track_args(file, &choice))
+        .arg(file)
         .spawn()
     {
         Ok(mut child) => {
@@ -989,7 +1062,7 @@ fn play_inner(app: &AppHandle, url: &str) -> Result<(), &'static str> {
             Ok(())
         }
         Err(_) => {
-            open_with_default(app, &file);
+            open_with_default(app, file);
             Ok(())
         }
     }
