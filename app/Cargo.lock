@@ -2109,7 +2109,6 @@ dependencies = [
  "tauri-plugin-updater",
  "trash",
  "unicode-normalization",
- "webview2-com",
  "windows-sys 0.59.0",
  "zip",
 ]

@@ -198,6 +198,20 @@ fn set_fullscreen(app: &AppHandle, on: Option<bool>) {
     if let Some(w) = app.get_window("film") {
         let _ = w.set_fullscreen(on.unwrap_or_else(|| !w.is_fullscreen().unwrap_or(false)));
         follow(app);
+        // Windows donne alors le clavier à la fenêtre de l'image, parfois un peu après.
+        for wait in [0, 150, 400] {
+            std::thread::sleep(Duration::from_millis(wait));
+            focus_controls(app);
+        }
+    }
+}
+
+/// Le clavier va toujours aux boutons : à leur fenêtre, puis à la page qu'elle contient.
+fn focus_controls(app: &AppHandle) {
+    if let Some(top) = app.get_webview_window("commandes") {
+        let _ = top.set_focus();
+        let page: &tauri::Webview = top.as_ref();
+        let _ = page.set_focus();
     }
 }
 
@@ -405,19 +419,13 @@ pub fn run(request: Request, browser_args: &'static str) {
             let controls = controls.transient_for_raw(&window.gtk_window()?);
             let controls = controls.build()?;
             follow(app.handle());
-            let _ = controls.set_focus();
-            let handle = app.handle().clone();
-            crate::keys::on_alt_enter(controls.as_ref(), move || set_fullscreen(&handle, None));
+            focus_controls(app.handle());
 
             let handle = app.handle().clone();
             window.on_window_event(move |event| match event {
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => follow(&handle),
                 // Retour par la barre des tâches : les touches vont aux boutons.
-                WindowEvent::Focused(true) => {
-                    if let Some(top) = handle.get_webview_window("commandes") {
-                        let _ = top.set_focus();
-                    }
-                }
+                WindowEvent::Focused(true) => focus_controls(&handle),
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
                     let app = handle.clone();
@@ -679,7 +687,8 @@ mod tests {
         nap(1200);
         look("Alt+Entrée repasse en fenêtre", &|v| v["fullscreen"] == false);
         robot.keys("{F11}");
-        nap(1000);
+        nap(1200);
+        look("F11 une dernière fois", &|v| v["fullscreen"] == true);
         nap(3500);
         robot.photo("4-plein-ecran-sans-boutons");
         robot.mouse(1024 - 28 - 20, 22 + 20);
@@ -711,15 +720,27 @@ mod tests {
         robot.photo("5-medflix");
         robot.mouse(8, 760);
         robot.click();
-        robot.keys("%{ENTER}");
-        while let Ok(line) = lines.recv_timeout(Duration::from_secs(90)) {
+        let limit = Instant::now() + Duration::from_secs(120);
+        for key in ["{F11}", "%{ENTER}", "{F11}"] {
+            robot.keys(key);
+            said = format!("{said} | {}", lines.recv_timeout(Duration::from_secs(20)).unwrap_or("RIEN".into()));
+        }
+        robot.photo("6-medflix-fenetre");
+        while let Ok(line) = lines.recv_timeout(limit.saturating_duration_since(Instant::now())) {
             said = format!("{said} | {line}");
         }
-        let _ = medflix.wait();
+        nap(1000);
+        if medflix.try_wait().unwrap().is_none() {
+            robot.photo("7-bloque");
+            let _ = medflix.kill();
+            said.push_str(" | BLOQUÉ");
+        }
         println!("::notice::enchaînement : {said}");
         let expected = [
             "essai avant : visible=Some(true) films=0 plein=Some(true)",
-            "essai raccourci : visible=Some(true) films=0 plein=Some(false)",
+            "essai F11 : visible=Some(true) films=0 plein=Some(false)",
+            "essai Alt+Entrée : visible=Some(true) films=0 plein=Some(true)",
+            "essai F11 encore : visible=Some(true) films=0 plein=Some(false)",
             "essai premier film : true", "essai pendant : visible=Some(false) films=1",
             "essai second film : true", "essai pendant le second : visible=Some(false) films=1",
             "essai après : visible=Some(true) films=0", "essai fichier absent : false", "essai fin : visible=Some(true) films=0",
