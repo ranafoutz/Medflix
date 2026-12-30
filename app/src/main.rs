@@ -565,8 +565,13 @@ impl<'a> Loading<'a> {
 
 // ---------- Téléchargement OneDrive avec suivi ----------
 
-/// Renvoie true si le fichier est prêt, false si annulé ou en erreur.
-fn download_with_progress(app: &AppHandle, file: &str) -> bool {
+enum Download {
+    Ready,
+    Cancelled,
+    Failed,
+}
+
+fn download_with_progress(app: &AppHandle, file: &str) -> Download {
     let total = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
     let done = Arc::new(AtomicU64::new(0));
     let on_disk = Arc::new(AtomicU64::new(0));
@@ -600,25 +605,43 @@ fn download_with_progress(app: &AppHandle, file: &str) -> bool {
         };
         if view.tick((m.bytes > 0).then_some(percent), &label) {
             cancel.store(true, Ordering::Relaxed);
+            break;
         }
         std::thread::sleep(Duration::from_millis(300));
     }
     stop.store(true, Ordering::Relaxed);
+    if cancel.load(Ordering::Relaxed) {
+        view.end();
+        // La lecture est interrompue, puis le film repasse « en ligne uniquement » : OneDrive
+        // efface ce qui était déjà arrivé. On attend un peu, au cas où il serait relancé aussitôt.
+        let (tell, freed) = std::sync::mpsc::channel();
+        let file = file.to_string();
+        std::thread::spawn(move || {
+            while !reader.is_finished() {
+                cloud::interrupt(&reader);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = reader.join();
+            cloud::free_up(&file);
+            let _ = tell.send(());
+        });
+        let _ = freed.recv_timeout(Duration::from_secs(5));
+        return Download::Cancelled;
+    }
     let result = reader
         .join()
         .unwrap_or_else(|_| Err(std::io::Error::other("lecture interrompue")));
     view.end();
     match result {
-        Ok(complete) => complete && !cancel.load(Ordering::Relaxed),
+        Ok(true) => Download::Ready,
+        Ok(false) => Download::Cancelled,
         Err(e) => {
-            if !cancel.load(Ordering::Relaxed) {
-                warn(
-                    app,
-                    "Le téléchargement depuis OneDrive a échoué",
-                    &format!("Vérifie que OneDrive est démarré et connecté, et qu'il reste de la place sur le disque.\n\n{e}"),
-                );
-            }
-            false
+            warn(
+                app,
+                "Le téléchargement depuis OneDrive a échoué",
+                &format!("Vérifie que OneDrive est démarré et connecté, et qu'il reste de la place sur le disque.\n\n{e}"),
+            );
+            Download::Failed
         }
     }
 }
@@ -926,8 +949,12 @@ fn play_inner(app: &AppHandle, url: &str) -> Result<(), &'static str> {
     let Some(file) = locate(app, &root, wanted.as_deref(), &name, true) else {
         return Err("Film introuvable sur le PC (ou choix annulé).");
     };
-    if cloud::is_online_only(&file) && !download_with_progress(app, &file) {
-        return Err("Le téléchargement OneDrive n'a pas abouti.");
+    if cloud::is_online_only(&file) {
+        match download_with_progress(app, &file) {
+            Download::Ready => {}
+            Download::Cancelled => return Err("Téléchargement annulé."),
+            Download::Failed => return Err("Le téléchargement OneDrive n'a pas abouti."),
+        }
     }
     let Ok(player) = wait_for_player(app, &file) else {
         return Err("Lecture annulée.");

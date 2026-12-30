@@ -246,6 +246,14 @@
     box = null;
   }
 
+  /** Croix : tout disparaît aussitôt, le logiciel arrête le téléchargement dans la foulée. */
+  function stopLoading() {
+    cancel = true;
+    closeTrailer();
+    removeBox();
+    removeStage();
+  }
+
   /** La grande vue garde l'affiche à la largeur de la barre ; l'ensemble rétrécit si l'écran est trop bas. */
   function fitStage() {
     const frame = stage?.firstElementChild;
@@ -292,7 +300,7 @@
       const quit = make("button", "mf-quit", "✕");
       quit.title = "Annuler le chargement";
       quit.setAttribute("aria-label", quit.title);
-      quit.addEventListener("click", () => (cancel = true));
+      quit.addEventListener("click", stopLoading);
       frame.append(big, quit);
       for (const [x, y] of [["left", "top"], ["right", "top"], ["left", "bottom"], ["right", "bottom"]]) {
         const ornament = make("span", "mf-orn");
@@ -333,7 +341,7 @@
       const stop = make("button", "mf-cancel", "✕");
       stop.title = "Annuler le chargement";
       stop.setAttribute("aria-label", stop.title);
-      stop.addEventListener("click", () => (cancel = true));
+      stop.addEventListener("click", stopLoading);
       const sky = document.createElement("canvas");
       bar.append(sky, make("div", "mf-label"), stop);
       box.append(poster, bar);
@@ -353,6 +361,7 @@
       const state = follow(target);
       // Fiche non reconnue : la grande vue s'affiche quand même, avec le nom du fichier.
       current = state.target || { title: name, poster: null, video: null };
+      if (cancel) return { target: state.target, cancel };
       if (!state.open) reduced = false;
       const large = !reduced && (state.open || !state.target);
       if (large) {
