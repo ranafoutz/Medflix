@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "film",
+  "description": "Boutons du lecteur intégré (page du logiciel, posée sur l'image du film).",
+  "windows": [
+    "commandes"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-start-resize-dragging",
+    "allow-film-state",
+    "allow-film-do"
+  ]
+}

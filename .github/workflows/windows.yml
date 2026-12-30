@@ -5,7 +5,8 @@ name: Installateur Windows
 
 on:
   push:
-    branches: [main]
+    # « essai-… » : tout est fabriqué et testé, rien n'est publié.
+    branches: [main, "essai-**"]
     paths: ["app/**", ".github/workflows/windows.yml"]
   workflow_dispatch:
 
@@ -15,6 +16,7 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: app
@@ -34,8 +36,19 @@ jobs:
       - name: Tests (chemins Windows, recherche, temps restant)
         run: cargo test --locked || cargo test
 
+      - name: Medflix sans optimisation, pour l'essai du lecteur intégré
+        run: cargo build
+
       - name: Essai du lecteur (vrai VLC pris sur videolan.org)
-        run: cargo test -- --ignored --nocapture
+        run: cargo test -- --ignored --nocapture --test-threads=1
+
+      - name: Captures d'écran de l'essai (branches d'essai seulement)
+        if: always() && startsWith(github.ref, 'refs/heads/essai-')
+        shell: bash
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add -f essais/captures && git commit -m "Captures de l'essai" && git push || echo "Aucune capture"
 
       - name: Outil Tauri
         # Version fixe : app/installateur/modele.nsi est le modèle de cette version précise.
@@ -55,6 +68,7 @@ jobs:
           if-no-files-found: error
 
       - name: Fiche de mise à jour (latest.json)
+        if: github.ref == 'refs/heads/main'
         id: release
         shell: pwsh
         env:

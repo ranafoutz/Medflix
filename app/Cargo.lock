@@ -2091,8 +2091,11 @@ dependencies = [
 
 [[package]]
 name = "medflix"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
+ "gdkx11",
+ "gtk",
+ "libloading",
  "reqwest",
  "rustls",
  "serde",
