@@ -23,6 +23,10 @@
   button { all: unset; box-sizing: border-box; display: grid; place-items: center; cursor: default; color: var(--ink); }
   .icon { width: 40px; height: 40px; border-radius: 50%; }
   .icon:hover, .icon:focus-visible { background: rgba(255, 255, 255, .14); }
+  /* Épisode précédent ou suivant : pour une série seulement, estompé s'il n'y en a pas. */
+  .episode { display: none; }
+  .series .episode { display: grid; }
+  .episode:disabled { opacity: .25; background: none; }
   .round { border: 1px solid var(--line); background: rgba(0, 0, 0, .45); }
   svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
   #play { width: 52px; height: 52px; }
@@ -100,18 +104,21 @@
     <div id="bar" role="slider" aria-label="Position dans le film"><div id="ghost"></div><div id="done"></div><div id="tip"></div></div>
     <div class="row">
       <button class="icon" id="play" title="Pause (Espace)"></button>
+      <button class="icon episode" id="before"><svg viewBox="0 0 20 20"><path d="M5.5 5v10M14.5 5L8 10l6.5 5z"/></svg></button>
       <button class="icon" id="back" title="Reculer de 10 secondes (←)"><svg viewBox="0 0 20 20"><path d="M6.2 5.2A6.5 6.5 0 1 1 3.5 10.5M6.5 2v3.5H10"/></svg></button>
       <button class="icon" id="next" title="Avancer de 10 secondes (→)"><svg viewBox="0 0 20 20"><path d="M13.8 5.2a6.5 6.5 0 1 0 2.7 5.3M13.5 2v3.5H10"/></svg></button>
+      <button class="icon episode" id="after"><svg viewBox="0 0 20 20"><path d="M14.5 5v10M5.5 5l6.5 5-6.5 5z"/></svg></button>
       <span class="time"><b id="now">0:00</b> / <span id="total">0:00</span></span>
       <span class="grow"></span>
       <button class="icon" id="mute" title="Couper le son (M)"></button>
       <div id="volume" role="slider" aria-label="Volume"><div id="level"></div></div>
-      <button class="icon" id="tracks" title="Langue et sous-titres"><svg viewBox="0 0 20 20"><path d="M2.5 4.5h15v9h-8l-3.5 3v-3H2.5zM5.5 8h5M12.5 8h2M5.5 10.5h2M9.5 10.5h5"/></svg></button>
+      <button class="icon" id="tracks" title="Langue, sous-titres et son"><svg viewBox="0 0 20 20"><path d="M2.5 4.5h15v9h-8l-3.5 3v-3H2.5zM5.5 8h5M12.5 8h2M5.5 10.5h2M9.5 10.5h5"/></svg></button>
       <button class="icon" id="full" title="Plein écran (F11)"></button>
     </div>
   </footer>
 
-  <div id="menu" class="fade"><div><h2>Langue</h2><div id="audio"></div></div><div><h2>Sous-titres</h2><div id="subs"></div></div></div>
+  <div id="menu" class="fade"><div><h2>Langue</h2><div id="audio"></div></div><div><h2>Sous-titres</h2><div id="subs"></div></div>
+    <div id="sound-column" title="Régulé : voix plus fortes, explosions moins fortes (R)"><h2>Son</h2><div id="sound"></div></div></div>
   <div id="resume" class="fade"><span id="resume-text"></span><button id="restart">Depuis le début</button></div>
 
   <div id="following" role="dialog" aria-label="Épisode suivant"><h2>Épisode suivant</h2><p id="following-title"></p>
@@ -186,11 +193,17 @@
     document.body.classList.toggle("windowed", !view.fullscreen);
     list("audio", view.audio_list, view.audio, false);
     list("subs", view.subtitle_list, view.subtitles, true);
+    // Absent si ce VLC n'a pas de quoi réguler le son.
+    $("sound-column").hidden = view.calm === null;
+    list("sound", [{ id: 0, name: "Normal" }, { id: 1, name: "Régulé" }], view.calm ? 1 : 0, false);
     $("resume").classList.toggle("open", performance.now() < resumeUntil && view.resumed > 0);
     $("resume-text").textContent = "Reprise à " + clock(view.resumed);
+    document.body.classList.toggle("series", !!(view.previous || view.next));
+    episode($("before"), "précédent", view.previous, "P");
+    episode($("after"), "suivant", view.next, "N");
     // Les 40 dernières secondes (moins pour un épisode court), puis une fois fini.
     const left = view.length - at;
-    const offer = !!view.next && view.ready && (view.ended || (view.length > 0 && left < Math.min(40000, view.length / 10) && !menuOpen()));
+    const offer = !!view.next && view.offer && view.ready && (view.ended || (view.length > 0 && left < Math.min(40000, view.length / 10) && !menuOpen()));
     const box = $("following");
     if (view.next) $("following-title").textContent = view.next;
     document.body.classList.toggle("ended", !!view.ended);
@@ -198,6 +211,10 @@
     if (view.ended && offer && !finished) { finished = true; showMenu(false); $("go").focus(); }
   }
   let finished = false;
+  function episode(button, which, title, key) {
+    button.disabled = !title;
+    button.title = title ? `Épisode ${which} : ${title} (${key})` : `Pas d'épisode ${which}`;
+  }
   // VLC dit « Track 1 - [French] » ou « Commentaire - [English] » : on garde l'essentiel, en français.
   const LANGUAGES = { french: "Français", english: "Anglais", spanish: "Espagnol", german: "Allemand", italian: "Italien", portuguese: "Portugais",
     japanese: "Japonais", korean: "Coréen", chinese: "Chinois", russian: "Russe", arabic: "Arabe", dutch: "Néerlandais", danish: "Danois", swedish: "Suédois",
@@ -208,6 +225,7 @@
     const title = /^(track|piste) \d+$/i.test(text) ? (language ? "" : text.replace(/^track/i, "Piste")) : text;
     return [language, title].filter(Boolean).join(" · ") || name;
   }
+  const ACTIONS = { audio: "audio", subs: "subtitles", sound: "calm" };
   function list(id, items, current, none) {
     const named = items.map((t) => ({ id: t.id, name: readable(t.name) }));
     // Deux pistes au même nom : numérotées.
@@ -223,7 +241,7 @@
       b.textContent = t.name;
       b.setAttribute("role", "menuitemradio");
       b.setAttribute("aria-checked", String(t.id === current));
-      b.onclick = () => { act(id === "audio" ? "audio" : "subtitles", t.id).then(refresh); };
+      b.onclick = () => { act(ACTIONS[id], t.id).then(refresh); };
       return b;
     }));
     if (!all.length) box.textContent = "—";
@@ -274,6 +292,9 @@
   $("play").onclick = toggle;
   $("back").onclick = () => go(here() - 10000);
   $("next").onclick = () => go(here() + 10000);
+  const change = (step) => { if (step < 0 ? view?.previous : view?.next) act("episode", step); };
+  $("before").onclick = () => change(-1);
+  $("after").onclick = () => change(1);
   $("mute").onclick = mute;
   $("tracks").onclick = () => showMenu(!menuOpen());
   $("full").onclick = () => fullscreen();
@@ -281,7 +302,7 @@
   $("close").onclick = () => act("close");
   $("restart").onclick = () => go(0);
   $("go").onclick = () => act("next");
-  $("no").onclick = () => { if (view) view.next = null; draw(); act("no-next").then(refresh); };
+  $("no").onclick = () => { if (view) view.offer = false; draw(); act("no-next").then(refresh); };
 
   // Un clic sur l'image : pause. Deux clics : plein écran (sans mettre en pause au passage).
   let clickTimer = 0;
@@ -332,6 +353,11 @@
       ArrowLeft: () => go(here() - 10000), ArrowRight: () => go(here() + 10000),
       ArrowUp: () => setVolume((view?.volume ?? 100) + 5), ArrowDown: () => setVolume((view?.volume ?? 100) - 5),
       m: () => !e.repeat && mute(),
+      // Régulateur de son.
+      r: () => { if (!e.repeat && view && view.calm !== null) { act("calm").then(refresh); wake(); } },
+      // Comme dans VLC : P et N, ou les touches ⏮ ⏭ du clavier.
+      p: () => !e.repeat && change(-1), MediaTrackPrevious: () => !e.repeat && change(-1),
+      n: () => !e.repeat && change(1), MediaTrackNext: () => !e.repeat && change(1),
       // Échap : ferme le menu, puis quitte le plein écran, puis revient à Medflix.
       Escape: () => { if (e.repeat) return; if (menuOpen()) showMenu(false); else if (view?.fullscreen) fullscreen(false); else act("close"); },
     };

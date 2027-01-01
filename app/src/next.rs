@@ -1,23 +1,29 @@
-//! L'épisode qui suit celui qu'on regarde, trouvé dans le dossier des films.
+//! Les épisodes qui entourent celui qu'on regarde, trouvés dans le dossier des films.
 //! Seuls les noms sont lus : rien n'est ouvert ni téléchargé.
 
 use crate::{find, names, paths};
 use std::path::Path;
 use unicode_normalization::UnicodeNormalization;
 
-/// `series` : le site dit que c'est un épisode. Les fichiers seulement numérotés
-/// (« 3 - Titre.mp4 ») ne se suivent que dans ce cas : une collection de films l'est aussi.
-pub fn after(root: &str, file: &str, series: bool) -> Option<String> {
-    // Sous Linux (essais seulement), les chemins ne sont pas ceux que `is_allowed` contrôle.
-    look(root, file, series).filter(|next| next != file && (cfg!(not(windows)) || paths::is_allowed(root, next)))
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Way {
+    Before,
+    After,
 }
 
-fn look(root: &str, file: &str, series: bool) -> Option<String> {
+/// L'épisode voisin, dans ce sens. `series` : le site dit que c'est un épisode. Les fichiers seulement numérotés
+/// (« 3 - Titre.mp4 ») ne se suivent que dans ce cas : une collection de films l'est aussi.
+pub fn neighbour(root: &str, file: &str, series: bool, way: Way) -> Option<String> {
+    // Sous Linux (essais seulement), les chemins ne sont pas ceux que `is_allowed` contrôle.
+    look(root, file, series, way).filter(|found| found != file && (cfg!(not(windows)) || paths::is_allowed(root, found)))
+}
+
+fn look(root: &str, file: &str, series: bool, way: Way) -> Option<String> {
     let path = Path::new(file);
     let (dir, name) = (path.parent()?, path.file_name()?.to_str()?);
     match names::episode_number(name) {
-        Some((series, season, _, last)) => by_episode(root, dir, series, season, last),
-        None if series => by_rank(root, dir, name),
+        Some((series, season, first, last)) => by_episode(root, dir, series, (season, first, last), way),
+        None if series => by_rank(root, dir, name, way),
         None => None,
     }
 }
@@ -70,7 +76,8 @@ fn is_shelf(root: &str, dir: &Path) -> bool {
     dir.file_name().is_none_or(|n| n.to_string_lossy().trim_start().starts_with('[')) || dir == Path::new(root)
 }
 
-fn by_episode(root: &str, dir: &Path, series: &str, season: u32, last: u32) -> Option<String> {
+fn by_episode(root: &str, dir: &Path, series: &str, here: (u32, u32, u32), way: Way) -> Option<String> {
+    let (season, first, last) = here;
     let me = identity(series);
     let same = |other: &str| !me.is_empty() && names::episode_number(other).is_some_and(|(s, ..)| identity(s) == me);
     let shelf = is_shelf(root, dir);
@@ -79,13 +86,22 @@ fn by_episode(root: &str, dir: &Path, series: &str, season: u32, last: u32) -> O
         if !related || !paths::is_video(other) {
             return;
         }
-        let Some((_, s, first, _)) = names::episode_number(other) else { return };
-        if !(s == season && first > last || s == season + 1 && season > 0) {
+        let Some((_, s, start, end)) = names::episode_number(other) else { return };
+        // La saison 0 (bonus) ne s'enchaîne pas avec les autres.
+        let fits = match way {
+            Way::After => s == season && start > last || s == season + 1 && season > 0,
+            Way::Before => s == season && end < first || s + 1 == season && s > 0,
+        };
+        if !fits {
             return;
         }
         let file = path.to_string_lossy().into_owned();
-        if best.as_ref().is_none_or(|(at, old)| ((s, first), &file) < (*at, old)) {
-            best = Some(((s, first), file));
+        let closer = |at: &(u32, u32), old: &String| match way {
+            Way::After => ((s, start), &file) < (*at, old),
+            Way::Before => (s, start) > *at || (s, start) == *at && &file < old,
+        };
+        if best.as_ref().is_none_or(|(at, old)| closer(at, old)) {
+            best = Some(((s, start), file));
         }
     };
     // Dans un dossier de série, un épisode peut porter le titre dans une autre langue.
@@ -93,7 +109,7 @@ fn by_episode(root: &str, dir: &Path, series: &str, season: u32, last: u32) -> O
         let other = entry.file_name().to_string_lossy().into_owned();
         offer(&entry.path(), &other, !shelf || same(&other));
     }
-    // Suite rangée ailleurs : dossier de la saison suivante, au-dessous ou à côté.
+    // Saison voisine rangée ailleurs : son dossier, au-dessous, au-dessus ou à côté.
     let related = |folder: &str| is_season_folder(folder) || (!me.is_empty() && identity(folder).contains(&me));
     let near = if shelf { None } else { dir.parent().filter(|p| Path::new(root).components().count() <= p.components().count()) };
     for place in [Some(dir).filter(|_| !shelf), near].into_iter().flatten() {
@@ -123,25 +139,28 @@ fn rank(name: &str) -> Option<(String, u32)> {
     digits.then(|| first.parse().ok().map(|n| (String::new(), n))).flatten()
 }
 
-fn by_rank(root: &str, dir: &Path, name: &str) -> Option<String> {
+fn by_rank(root: &str, dir: &Path, name: &str, way: Way) -> Option<String> {
     let (series, n) = rank(name)?;
-    let lowest = |dir: &Path, series: Option<&str>, above: Option<u32>| {
+    let beyond = |r: u32, from: u32| if way == Way::After { r > from } else { r < from };
+    // Du plus proche au plus loin ; à rang égal, l'ordre des noms.
+    let far = |r: u32| if way == Way::After { r } else { u32::MAX - r };
+    let nearest = |dir: &Path, series: Option<&str>, from: Option<u32>| {
         std::fs::read_dir(dir)
             .ok()?
             .flatten()
             .filter_map(|e| {
                 let other = e.file_name().to_string_lossy().into_owned();
                 let (s, r) = rank(&other).filter(|_| paths::is_video(&other))?;
-                (series.is_none_or(|x| x == s) && above.is_none_or(|a| r > a))
-                    .then(|| (r, e.path().to_string_lossy().into_owned()))
+                (series.is_none_or(|x| x == s) && from.is_none_or(|a| beyond(r, a)))
+                    .then(|| (far(r), e.path().to_string_lossy().into_owned()))
             })
             .min()
             .map(|(_, file)| file)
     };
-    if let Some(next) = lowest(dir, Some(&series), Some(n)) {
-        return Some(next);
+    if let Some(found) = nearest(dir, Some(&series), Some(n)) {
+        return Some(found);
     }
-    // Fin du dossier « 1 - Thème » : le début de « 2 - Thème ».
+    // Bout du dossier « 1 - Thème » : le début de « 2 - Thème » (ou l'inverse).
     if is_shelf(root, dir) {
         return None;
     }
@@ -152,11 +171,11 @@ fn by_rank(root: &str, dir: &Path, name: &str) -> Option<String> {
         .filter(|e| e.path().is_dir())
         .filter_map(|e| {
             let (t, r) = rank(e.file_name().to_str()?)?;
-            (t == theme && r > here).then(|| (r, e.path()))
+            (t == theme && beyond(r, here)).then(|| (far(r), e.path()))
         })
         .min()?
         .1;
-    lowest(&folder, None, None)
+    nearest(&folder, None, None)
 }
 
 #[cfg(test)]
@@ -192,11 +211,15 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, b"").unwrap();
         }
-        let next = |file: &str, series: bool| {
-            let found = look(&root.to_string_lossy(), &root.join(file).to_string_lossy(), series)?;
+        let near = |file: &str, series: bool, way: Way| {
+            let found = look(&root.to_string_lossy(), &root.join(file).to_string_lossy(), series, way)?;
             Some(Path::new(&found).strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"))
         };
-        let same = |a: &str, b: &str| assert_eq!(next(a, true).as_deref(), Some(b), "après {a}");
+        // Dans les deux sens : ce qui suit a pour précédent ce qu'on quitte.
+        let same = |a: &str, b: &str| {
+            assert_eq!(near(a, true, Way::After).as_deref(), Some(b), "après {a}");
+            assert_eq!(near(b, true, Way::Before).as_deref(), Some(a), "avant {b}");
+        };
         same("[ SERIES ]/ANDOR/Andor S01E11.mkv", "[ SERIES ]/ANDOR/Andor S01E12.mkv");
         same("[ SERIES ]/ANDOR/Andor S01E12.mkv", "[ SERIES ]/ANDOR/Andor S02E01.mkv");
         same("[ SERIES ]/handmaid's tale/la servante ecarlate S01E10.mkv", "[ SERIES ]/handmaid's tale/The Handmaid's Tale S02E01.m4v");
@@ -214,10 +237,18 @@ mod tests {
             "[ SERIES ]/ANDOR/Andor S02E01.mkv", "[ SERIES ]/Pluribus.S01.MULTi.VFF/Pluribus.S01E09.FiNAL.MULTi.mkv", "[ SERIES ]/Silo/Silo S01E10.mkv",
             "[ SERIES ]/Duo S01E01.mkv", "[ ANIMES ]/Denver/Denver le dernier dinosaure - 10 - Deux.avi", "[ EMISSIONS ]/Cartes/10 - Europe/1 - Pourquoi.mp4", "[ EMISSIONS ]/Tribunal/JC.mkv",
         ] {
-            assert_eq!(next(last, true), None, "après {last}");
+            assert_eq!(near(last, true, Way::After), None, "après {last}");
+        }
+        for first in [
+            "[ SERIES ]/ANDOR/Andor S01E11.mkv", "[ SERIES ]/Slow Horses/S01/Slow Horses S01E06 CUSTOM.mkv", "[ SERIES ]/Silo/Silo S03E01.mkv",
+            "[ SERIES ]/Autre S01E02.mkv", "[ ANIMES ]/Denver/Denver le dernier dinosaure - 09 - Un.avi", "[ EMISSIONS ]/Cartes/1 - Religion/2 - Suite.mp4",
+            "[ EMISSIONS ]/Tribunal/PPDA.mkv",
+        ] {
+            assert_eq!(near(first, true, Way::Before), None, "avant {first}");
         }
         // Films numérotés d'une collection : jamais « l'épisode suivant ».
-        assert_eq!(next("[ FILMS ]/Disney/1 - Blanche-Neige.mkv", false), None);
+        assert_eq!(near("[ FILMS ]/Disney/1 - Blanche-Neige.mkv", false, Way::After), None);
+        assert_eq!(near("[ FILMS ]/Disney/2 - Pinocchio.mkv", false, Way::Before), None);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

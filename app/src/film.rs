@@ -6,7 +6,7 @@
 //!
 //! Dialogue avec Medflix, une ligne par message : « lecture » dès que l'image et les
 //! boutons sont là, « fin » juste avant de se fermer ; « stop » en entrée arrête le film.
-//! « suivant {…} » précède « fin » quand l'épisode suivant est demandé.
+//! « suivant {…} » ou « precedent {…} » vient avant « fin » quand un autre épisode est demandé.
 
 use crate::libvlc::{Choice, Player, State as Engine, Surface};
 use serde::{Deserialize, Serialize};
@@ -22,8 +22,9 @@ use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, State, WebviewUr
 pub const ARG: &str = "--film=";
 pub const STARTED: &str = "lecture";
 pub const FINISHED: &str = "fin";
-/// Suivi des pistes changées à la main (voir `Kept`), à garder pour l'épisode suivant.
+/// Suivis de ce que l'autre épisode doit garder (voir `Kept`).
 pub const NEXT: &str = "suivant ";
+pub const PREVIOUS: &str = "precedent ";
 pub const STOP: &str = "stop";
 /// Le film n'a pas pu démarrer ici : Medflix l'ouvre dans VLC.
 const CANNOT_PLAY: i32 = 3;
@@ -47,16 +48,22 @@ pub struct Request {
     pub fullscreen: bool,
     /// Volume et endroits où reprendre.
     pub memory: PathBuf,
-    /// Titre de l'épisode suivant, à proposer à la fin.
+    /// Titres des épisodes voisins ; aucun des deux pour un film.
+    #[serde(default)]
+    pub previous: Option<String>,
     #[serde(default)]
     pub next: Option<String>,
 }
 
-/// Rangs des pistes choisies à la main pendant l'épisode ; -1 : sous-titres coupés.
+/// Ce qui passe d'un épisode à l'autre.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Kept {
+    /// Rangs des pistes choisies à la main ; -1 : sous-titres coupés.
     pub audio: Option<usize>,
     pub subtitles: Option<i64>,
+    /// Plein écran, et place de la fenêtre sinon.
+    pub fullscreen: Option<bool>,
+    pub rect: Option<[i32; 4]>,
 }
 
 // ---------- Mémoire : volume, reprise ----------
@@ -64,6 +71,9 @@ pub struct Kept {
 #[derive(Default, Serialize, Deserialize)]
 struct Memory {
     volume: Option<i32>,
+    /// Régulateur de son allumé.
+    #[serde(default)]
+    calm: bool,
     /// Fichier → endroit (ms) et date (s), pour oublier les plus anciens.
     #[serde(default)]
     films: HashMap<String, (i64, u64)>,
@@ -144,13 +154,18 @@ struct View {
     time: i64,
     length: i64,
     volume: Option<i32>,
+    /// Régulateur de son ; None : pas proposé.
+    calm: Option<bool>,
     fullscreen: bool,
     resumed: i64,
     audio: i32,
     audio_list: Vec<Choice>,
     subtitles: i32,
     subtitle_list: Vec<Choice>,
+    previous: Option<String>,
     next: Option<String>,
+    /// La proposition de fin n'a pas été écartée.
+    offer: bool,
     ended: bool,
 }
 
@@ -170,13 +185,16 @@ fn look(app: &AppHandle, film: &Film) -> View {
         time: p.map_or(0, Player::time),
         length: p.map_or(0, Player::length),
         volume: p.and_then(Player::volume),
+        calm: p.filter(|p| p.can_calm()).map(|_| film.memory.lock().unwrap().calm),
         fullscreen,
         resumed: film.resumed.load(Ordering::Relaxed),
         audio: p.map_or(-1, Player::audio),
         audio_list: p.map(Player::audio_list).unwrap_or_default(),
         subtitles: p.map_or(-1, Player::subtitles),
         subtitle_list: p.map(Player::subtitle_list).unwrap_or_default(),
-        next: film.request.next.clone().filter(|_| !film.no_next.load(Ordering::Relaxed)),
+        previous: film.request.previous.clone(),
+        next: film.request.next.clone(),
+        offer: !film.no_next.load(Ordering::Relaxed),
         ended: film.ended.load(Ordering::Relaxed),
     }
 }
@@ -186,7 +204,10 @@ fn film_do(app: AppHandle, film: State<Arc<Film>>, action: String, value: Option
     let number = value.unwrap_or(0.0);
     match action.as_str() {
         "close" => return close(&app, &film, 0),
-        "next" => return go_next(&app, &film),
+        // Accepté en fin d'épisode : celui-ci est vu.
+        "next" => return go_to(&app, &film, NEXT, true),
+        // Boutons précédent et suivant : l'endroit est gardé, pour y revenir.
+        "episode" => return go_to(&app, &film, if number < 0.0 { PREVIOUS } else { NEXT }, false),
         "no-next" => {
             film.no_next.store(true, Ordering::Relaxed);
             return;
@@ -213,6 +234,14 @@ fn film_do(app: AppHandle, film: State<Arc<Film>>, action: String, value: Option
             p.set_volume(percent);
             film.memory.lock().unwrap().volume = Some(percent);
         }
+        // Gardé pour les films suivants, comme le volume.
+        "calm" => {
+            let on = value.map_or_else(|| !film.memory.lock().unwrap().calm, |v| v > 0.0);
+            p.calm(on);
+            let mut memory = film.memory.lock().unwrap();
+            memory.calm = on;
+            memory.write(&film.request.memory);
+        }
         "audio" => {
             p.set_audio(number as i32);
             film.kept.lock().unwrap().audio = rank(p.audio_list(), number as i32);
@@ -232,16 +261,25 @@ fn rank(list: Vec<Choice>, id: i32) -> Option<usize> {
     list.iter().position(|t| t.id == id)
 }
 
-/// Se ferme en demandant l'épisode suivant à Medflix.
-fn go_next(app: &AppHandle, film: &Arc<Film>) {
-    if film.request.next.is_none() || film.closing.load(Ordering::SeqCst) {
+/// Se ferme en demandant un autre épisode à Medflix.
+fn go_to(app: &AppHandle, film: &Arc<Film>, which: &str, seen: bool) {
+    let r = &film.request;
+    let there = if which == NEXT { &r.next } else { &r.previous };
+    if there.is_none() || !film.started.load(Ordering::SeqCst) || film.closing.load(Ordering::SeqCst) {
         return;
     }
-    let kept = *film.kept.lock().unwrap();
-    say(&format!("{NEXT}{}", serde_json::to_string(&kept).unwrap_or_default()));
+    let mut kept = *film.kept.lock().unwrap();
+    if let Some(w) = app.get_window("film") {
+        kept.fullscreen = w.is_fullscreen().ok();
+        if let (Ok(at), Ok(size)) = (w.inner_position(), w.inner_size()) {
+            kept.rect = Some([at.x, at.y, size.width as i32, size.height as i32]);
+        }
+    }
+    say(&format!("{which}{}", serde_json::to_string(&kept).unwrap_or_default()));
     close(app, film, 0);
-    // Passé au suivant pendant le générique : celui-ci est vu.
-    forget(film);
+    if seen {
+        forget(film);
+    }
 }
 
 /// La prochaine fois, le film repart du début.
@@ -341,6 +379,9 @@ fn watch(app: AppHandle, film: Arc<Film>, surface: Surface) {
     };
     film.resumed.store(resume, Ordering::Relaxed);
     let p = film.player.get_or_init(|| player);
+    if film.memory.lock().unwrap().calm {
+        p.calm(true);
+    }
     if !p.play() {
         return close(&app, &film, CANNOT_PLAY);
     }
@@ -592,11 +633,14 @@ mod tests {
     #[test]
     fn memoire_relue_et_fichier_abime_ignore() {
         let path = std::env::temp_dir().join(format!("medflix-lecteur-{}.json", std::process::id()));
-        let mut m = Memory { volume: Some(70), ..Default::default() };
+        let mut m = Memory { volume: Some(70), calm: true, ..Default::default() };
         m.note("a.mkv", 600_000, 7_200_000, 1);
         m.write(&path);
         let back = Memory::read(&path);
-        assert_eq!((back.volume, back.films.get("a.mkv").copied()), (Some(70), Some((600_000, 1))));
+        assert_eq!((back.volume, back.calm, back.films.get("a.mkv").copied()), (Some(70), true, Some((600_000, 1))));
+        // Fichier d'une version plus ancienne.
+        std::fs::write(&path, r#"{"volume":40,"films":{}}"#).unwrap();
+        assert_eq!((Memory::read(&path).volume, Memory::read(&path).calm), (Some(40), false));
         std::fs::write(&path, "{abîmé").unwrap();
         assert!(Memory::read(&path).films.is_empty());
         let _ = std::fs::remove_file(path);
@@ -678,6 +722,7 @@ mod tests {
         assert_eq!(tauri::async_runtime::block_on(crate::vlc::refresh(crate::vlc::SOURCE, &dir, &progress)), Ok(true));
         let engine = crate::vlc::own(&dir).unwrap().1.parent().unwrap().to_path_buf();
         assert!(crate::vlc::has_engine(&engine), "moteur 64 bits");
+        crate::libvlc::tests::regulator(&engine, &dir);
         // Fabriqué juste avant par `cargo build`.
         let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("debug").join("medflix.exe");
         assert!(app.is_file(), "{} absent", app.display());
@@ -695,6 +740,7 @@ mod tests {
             rect: Some([80, 60, 800, 520]),
             fullscreen: true,
             memory: dir.join("lecteur.json"),
+            previous: None,
             next: None,
         };
         let begun = Instant::now();
@@ -737,6 +783,12 @@ mod tests {
         robot.keys("{RIGHT}");
         nap(1200);
         look("flèche avance de 10 s", &|v| v["playing"] == true && v["time"].as_i64().unwrap_or(0) > paused + 10_000);
+        robot.keys("r");
+        nap(1500);
+        look("régulateur allumé, le film continue", &|v| v["calm"] == true && v["playing"] == true && v["time"].as_i64().unwrap_or(0) > paused + 11_000);
+        robot.keys("r");
+        nap(700);
+        look("régulateur éteint", &|v| v["calm"] == false && v["playing"] == true);
         robot.mouse(512, 300);
         robot.click();
         nap(900);
@@ -803,7 +855,8 @@ mod tests {
         robot.photo("5-medflix");
         robot.mouse(8, 760);
         robot.click();
-        let limit = Instant::now() + Duration::from_secs(180);
+        let limit = Instant::now() + Duration::from_secs(200);
+        let mut shown = Vec::new();
         for key in ["{F11}", "%{ENTER}", "{F11}"] {
             robot.keys(key);
             said = format!("{said} | {}", lines.recv_timeout(Duration::from_secs(20)).unwrap_or("RIEN".into()));
@@ -820,12 +873,26 @@ mod tests {
                 nap(4500);
                 robot.photo("8-episode-fini");
                 robot.keys("{ENTER}");
-            } else if line.starts_with("essai à l'écran : Essai S01E02") {
+            } else if line.starts_with("essai à l'écran : Essai S01E0") {
+                // E01 (au clavier plus haut), E02, P revient au E01, N repart au E02, puis Échap.
+                shown.push(line.contains("S01E02"));
                 nap(2500);
-                robot.photo("9-episode-suivant");
-                robot.keys("{ESC}");
-                nap(1200);
-                robot.keys("{ESC}");
+                match shown[..] {
+                    [_, true] => {
+                        robot.mouse(512, 300);
+                        nap(400);
+                        robot.photo("9-episode-suivant");
+                        robot.keys("p");
+                    }
+                    [_, _, false] => robot.keys("n"),
+                    [_, _, _, true] => {
+                        robot.photo("10-encore-le-suivant");
+                        robot.keys("{ESC}");
+                        nap(1200);
+                        robot.keys("{ESC}");
+                    }
+                    _ => {}
+                }
             }
         }
         nap(1000);
@@ -835,6 +902,7 @@ mod tests {
             said.push_str(" | BLOQUÉ");
         }
         println!("::notice::enchaînement : {said}");
+        assert_eq!(shown, [false, true, false, true], "épisodes vus (vrai : le second)");
         let expected = [
             "essai avant : visible=Some(true) films=0 plein=Some(true)",
             "essai F11 : visible=Some(true) films=0 plein=Some(false)",
@@ -862,11 +930,12 @@ mod tests {
             rect: Some([-8, 0, 1280, 850]),
             fullscreen: false,
             memory: "C:\\m.json".into(),
+            previous: None,
             next: Some("Série S01E02".into()),
         };
         let back: Request = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!((back.file, back.rect, back.options, back.next), (r.file, r.rect, r.options, r.next));
-        let kept = Kept { audio: Some(1), subtitles: Some(-1) };
+        let kept = Kept { audio: Some(1), subtitles: Some(-1), fullscreen: Some(false), rect: Some([-8, 0, 800, 500]) };
         let line = format!("{NEXT}{}", serde_json::to_string(&kept).unwrap());
         assert_eq!(line.strip_prefix(NEXT).and_then(|t| serde_json::from_str::<Kept>(t).ok()), Some(kept));
     }

@@ -12,6 +12,9 @@ Il remplace l'ancienne version Electron (0.14.0). L'installateur passe d'environ
   L'image vient du moteur de VLC (libvlc). S'il ne peut pas démarrer, le film s'ouvre dans VLC comme avant.
   Si VLC n'est pas installé, Medflix en prend une copie « portable » sur videolan.org, la vérifie et la garde à jour
   tout seul (un VLC déjà installé n'est jamais touché). En dernier recours, c'est le lecteur Windows qui s'ouvre. Medflix s'efface pendant la lecture dans VLC et revient à la fin.
+- **Séries** : épisode précédent ou suivant par les boutons du lecteur (touches P et N), et proposé à la fin d'un épisode.
+- **Son régulé** : au choix dans le menu des langues du lecteur (touche R), les voix montent et les explosions baissent.
+- **Son depuis le téléphone** : la télécommande du site règle le son général de Windows.
 - **Sécurité** : seules les vidéos du dossier choisi sur le PC peuvent être ouvertes. Le site n'est jamais cru sur parole.
 - **Dossier des films trouvé tout seul** : au premier lancement, ou si le disque a changé, Medflix cherche les films du
   catalogue sur le PC, dans OneDrive et sur les disques branchés, puis demande juste « C'est bien ça ? ».
@@ -73,6 +76,7 @@ branche des photos de l'écran (`app/essais/captures`).
 - `app/src/main.rs` : fenêtre, lecture, dialogues, téléchargement OneDrive.
 - `app/src/film.rs` : lecteur intégré, un processus à part (`medflix.exe --film=…`) ; `app/ui/film.html` : ses boutons.
 - `app/src/libvlc.rs` : accès au moteur de VLC, chargé à la demande.
+- `app/src/next.rs` : épisode précédent et suivant ; `app/src/sound.rs` : son général de Windows.
 - `app/src/paths.rs` : contrôle des liens `vlc://` et des chemins (tests compris).
 - `app/src/find.rs` : recherche d'un film par son nom.
 - `app/src/cloud.rs` : fichiers OneDrive.

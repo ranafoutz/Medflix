@@ -13,6 +13,7 @@ mod net;
 mod next;
 mod onedrive;
 mod paths;
+mod sound;
 mod tracks;
 mod stats;
 mod vlc;
@@ -35,8 +36,10 @@ use tauri_plugin_opener::OpenerExt;
 const SITE: &str = "https://medflix.ranafoutz.workers.dev";
 /// Options du moteur WebView2, identiques pour toutes les fenêtres (sinon la seconde
 /// ne s'ouvre pas) : celles de Tauri par défaut, plus la lecture automatique avec le
-/// son (bande-annonce lancée depuis la télécommande, sans clic sur le PC).
-const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required";
+/// son (bande-annonce lancée depuis la télécommande, sans clic sur le PC). Pendant un film la
+/// page est cachée : sans les deux dernières, elle s'endort au bout de 5 minutes et la
+/// télécommande se coupe.
+const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,IntensiveWakeUpThrottling --autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding";
 /// Hauteur de la barre de titre noire (cachée en plein écran).
 const BAR: f64 = 32.0;
 
@@ -776,15 +779,26 @@ fn engine(app: &AppHandle) -> Option<PathBuf> {
     })
 }
 
-/// L'épisode suivant : son fichier, et la langue demandée au départ.
-struct Following {
+/// Un épisode voisin de celui qui passe.
+struct Episode {
     file: String,
     title: String,
+}
+
+/// Les épisodes voisins, et la langue demandée au départ.
+#[derive(Default)]
+struct Series {
+    previous: Option<Episode>,
+    next: Option<Episode>,
     asked: tracks::Pairs,
 }
 
+/// Plein écran ou non, et place de la fenêtre.
+type Place = (bool, Option<[i32; 4]>);
+
 /// Lit le film dans Medflix (voir film.rs). Faux : rien n'est à l'écran, à ouvrir dans VLC.
-fn play_inside(app: &AppHandle, file: &str, choice: &[(String, String)], following: Option<Following>) -> bool {
+/// `place` : celle de l'épisode qu'on quitte ; sinon, celle de Medflix.
+fn play_inside(app: &AppHandle, file: &str, choice: &[(String, String)], series: Series, place: Option<Place>) -> bool {
     let (Some(engine), Some(w)) = (engine(app), window(app)) else {
         return false;
     };
@@ -802,19 +816,24 @@ fn play_inside(app: &AppHandle, file: &str, choice: &[(String, String)], followi
     let mut options = track_args(file, choice);
     let no_subtitles = options.iter().any(|o| o == "--no-spu");
     options.retain(|o| o != "--no-spu");
+    let (fullscreen, rect) = place.unwrap_or_else(|| {
+        let rect = match (w.inner_position(), w.inner_size()) {
+            (Ok(at), Ok(size)) => Some([at.x, at.y, size.width as i32, size.height as i32]),
+            _ => None,
+        };
+        (w.is_fullscreen().unwrap_or(true), rect)
+    });
     let request = film::Request {
         file: file.to_string(),
         title: clean.rsplit_once('.').map_or(clean.as_str(), |(stem, _)| stem).to_string(),
         engine,
         options,
         no_subtitles,
-        rect: match (w.inner_position(), w.inner_size()) {
-            (Ok(at), Ok(size)) => Some([at.x, at.y, size.width as i32, size.height as i32]),
-            _ => None,
-        },
-        fullscreen: w.is_fullscreen().unwrap_or(true),
+        rect,
+        fullscreen,
         memory,
-        next: following.as_ref().map(|f| f.title.clone()),
+        previous: series.previous.as_ref().map(|e| e.title.clone()),
+        next: series.next.as_ref().map(|e| e.title.clone()),
     };
     let Ok(request) = serde_json::to_string(&request) else {
         return false;
@@ -863,22 +882,27 @@ fn play_inside(app: &AppHandle, file: &str, choice: &[(String, String)], followi
     let app = app.clone();
     let file = file.to_string();
     std::thread::spawn(move || {
-        let mut next = None;
+        let mut wanted = None;
         while let Ok(line) = lines.recv() {
             if line == film::FINISHED {
                 break;
             }
-            if let Some(kept) = line.strip_prefix(film::NEXT) {
-                next = serde_json::from_str::<film::Kept>(kept).ok();
+            for next in [true, false] {
+                if let Some(kept) = line.strip_prefix(if next { film::NEXT } else { film::PREVIOUS }) {
+                    wanted = serde_json::from_str::<film::Kept>(kept).ok().map(|kept| (next, kept));
+                }
             }
         }
         let shared = app.state::<Shared>();
         *shared.film.lock().unwrap() = None;
         // Un autre film vient d'être lancé (télécommande) : il passe devant.
-        let next = next.zip(following).filter(|_| !shared.busy.swap(true, Ordering::SeqCst));
-        if let Some((_, following)) = &next {
+        let Series { previous, next, asked } = series;
+        let wanted = wanted
+            .and_then(|(after, kept)| Some((if after { next } else { previous }?, kept, after)))
+            .filter(|_| !shared.busy.swap(true, Ordering::SeqCst));
+        if let Some((episode, _, after)) = &wanted {
             // Le suivi couvre la page avant qu'elle ne réapparaisse.
-            Loading::start(&app, &following.file).tick(None, "Épisode suivant");
+            Loading::start(&app, &episode.file).tick(None, if *after { "Épisode suivant" } else { "Épisode précédent" });
         }
         // De retour sous le film avant qu'il disparaisse (ou tout de suite s'il a planté).
         if let Some(w) = window(&app) {
@@ -892,23 +916,24 @@ fn play_inside(app: &AppHandle, file: &str, choice: &[(String, String)], followi
         if let Some(page) = site(&app) {
             let _ = page.set_focus();
         }
-        if let Some((kept, following)) = next {
-            play_next(&app, &file, kept, following);
+        if let Some((episode, kept, _)) = wanted {
+            change_episode(&app, &file, kept, &episode.file, &asked);
         }
     });
     true
 }
 
-/// L'épisode suivant, dans la langue et avec les sous-titres de celui qui finit.
+/// Un autre épisode, dans la langue, avec les sous-titres et à la place de celui qu'on quitte.
 /// `busy` est déjà pris.
-fn play_next(app: &AppHandle, before: &str, kept: film::Kept, following: Following) {
-    let choice = tracks::by_language(&tracks::read(before), &following.asked, kept.audio, kept.subtitles);
-    let series = following.asked.iter().filter(|(k, _)| k == "ep").cloned();
-    let result = open_file(app, &following.file, &choice.into_iter().chain(series).collect());
+fn change_episode(app: &AppHandle, left: &str, kept: film::Kept, file: &str, asked: &tracks::Pairs) {
+    let choice = tracks::by_language(&tracks::read(left), asked, kept.audio, kept.subtitles);
+    let series = asked.iter().filter(|(k, _)| k == "ep").cloned();
+    let place = kept.fullscreen.map(|full| (full, kept.rect));
+    let result = open_file(app, file, &choice.into_iter().chain(series).collect(), place);
     in_page(app, "end()");
     app.state::<Shared>().busy.store(false, Ordering::SeqCst);
     if let Err(message) = result {
-        eprintln!("Épisode suivant : {message}");
+        eprintln!("Changement d'épisode : {message}");
     }
 }
 
@@ -931,21 +956,21 @@ fn rehearse(app: AppHandle, film: String) {
             pause(4);
             show(step);
         }
-        println!("essai premier film : {}", play_inside(&app, &film, &[], None));
+        println!("essai premier film : {}", play_inside(&app, &film, &[], Series::default(), None));
         pause(3);
         show("pendant");
-        println!("essai second film : {}", play_inside(&app, &film, &[], None));
+        println!("essai second film : {}", play_inside(&app, &film, &[], Series::default(), None));
         pause(3);
         show("pendant le second");
         stop_film(&app);
         pause(1);
         show("après");
-        // Le robot va au bout de l'épisode, accepte le suivant, puis le ferme.
+        // Le robot va au bout de l'épisode, accepte le suivant, revient, repart, puis ferme.
         if let Ok(folder) = std::env::var("MEDFLIX_ESSAI_SERIE") {
             write_root(&app, &folder);
             let first = std::path::Path::new(&folder).join("Essai S01E01.mkv").to_string_lossy().into_owned();
             let asked: tracks::Pairs = [("al", "en"), ("sl", "fr"), ("ep", "1")].map(|(k, v)| (k.into(), v.into())).into();
-            println!("essai épisode : {:?}", open_file(&app, &first, &asked));
+            println!("essai épisode : {:?}", open_file(&app, &first, &asked, None));
             let shared = app.state::<Shared>();
             let idle = || shared.players.load(Ordering::SeqCst) == 0 && !shared.busy.load(Ordering::SeqCst);
             let mut quiet = 0;
@@ -958,7 +983,7 @@ fn rehearse(app: AppHandle, film: String) {
             }
             show("série finie");
         }
-        println!("essai fichier absent : {}", play_inside(&app, "Z:\\rien.mkv", &[], None));
+        println!("essai fichier absent : {}", play_inside(&app, "Z:\\rien.mkv", &[], Series::default(), None));
         show("fin");
         app.exit(0);
     });
@@ -1007,11 +1032,11 @@ fn play_inner(app: &AppHandle, url: &str) -> Result<(), &'static str> {
     let Some(file) = locate(app, &root, wanted.as_deref(), &name, true) else {
         return Err("Film introuvable sur le PC (ou choix annulé).");
     };
-    open_file(app, &file, &choice)
+    open_file(app, &file, &choice, None)
 }
 
 /// Télécharge si besoin, choisit les pistes et lance la lecture.
-fn open_file(app: &AppHandle, file: &str, asked: &tracks::Pairs) -> Result<(), &'static str> {
+fn open_file(app: &AppHandle, file: &str, asked: &tracks::Pairs, place: Option<Place>) -> Result<(), &'static str> {
     if cloud::is_online_only(file) {
         match download_with_progress(app, file) {
             Download::Ready => {}
@@ -1024,13 +1049,14 @@ fn open_file(app: &AppHandle, file: &str, asked: &tracks::Pairs) -> Result<(), &
     };
     // Le fichier est là : ses vraies pistes, plutôt que la première de la bonne langue.
     let choice = tracks::resolve(&tracks::read(file), asked);
-    let series = asked.iter().any(|(k, v)| k == "ep" && v == "1");
-    let following = read_root(app).and_then(|root| next::after(&root, file, series)).map(|next| Following {
-        title: next::title(&next),
-        file: next,
-        asked: asked.clone(),
-    });
-    if play_inside(app, file, &choice, following) {
+    let episode = asked.iter().any(|(k, v)| k == "ep" && v == "1");
+    let root = read_root(app);
+    let near = |way| {
+        let file = next::neighbour(root.as_deref()?, file, episode, way)?;
+        Some(Episode { title: next::title(&file), file })
+    };
+    let series = Series { previous: near(next::Way::Before), next: near(next::Way::After), asked: asked.clone() };
+    if play_inside(app, file, &choice, series, place) {
         #[cfg(debug_assertions)]
         println!("essai à l'écran : {} {choice:?}", next::title(file));
         return Ok(());
@@ -1166,6 +1192,12 @@ async fn library_choose(app: AppHandle) -> bool {
     tauri::async_runtime::spawn_blocking(move || choose_root(&app).is_some())
         .await
         .unwrap_or(false)
+}
+
+/// Monte ou baisse le son de l'ordinateur (télécommande).
+#[tauri::command]
+fn sound(steps: i32) {
+    sound::press(steps);
 }
 
 #[tauri::command]
@@ -1475,7 +1507,8 @@ fn main() {
             library_status,
             library_search,
             library_use,
-            library_choose
+            library_choose,
+            sound
         ])
         .setup(|app| {
             check_for_update(app.handle().clone());

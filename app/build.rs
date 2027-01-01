@@ -20,6 +20,7 @@ fn main() {
             "library_search",
             "library_use",
             "library_choose",
+            "sound",
             "film_state",
             "film_do",
         ]),

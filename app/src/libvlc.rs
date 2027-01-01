@@ -80,6 +80,74 @@ api! {
     track_description_list_release: fn(*mut TrackNode);
 }
 
+/// Régulateur de son : le compresseur de VLC. Les voix gagnent environ 7 dB, une explosion en
+/// perd 6, et rien ne sature (mesuré par `regulateur` plus bas).
+const CALM: [&str; 7] = [
+    "--compressor-rms-peak=0.2",
+    "--compressor-attack=5",
+    "--compressor-release=300",
+    "--compressor-threshold=-24",
+    "--compressor-ratio=8",
+    "--compressor-knee=6",
+    "--compressor-makeup-gain=9",
+];
+
+#[repr(C)]
+struct ObjectList {
+    kind: c_int,
+    count: c_int,
+    values: *const Ptr,
+}
+
+/// libvlc ne sait pas poser un filtre de son : on passe par libvlccore, comme il le fait
+/// lui-même pour son égaliseur. Identique dans toute la branche 3.0.
+struct Core {
+    set: unsafe extern "C" fn(Ptr, *const c_char, c_int, *const c_char) -> c_int,
+    children: unsafe extern "C" fn(Ptr) -> *mut ObjectList,
+    release: unsafe extern "C" fn(*mut ObjectList),
+    _lib: Library,
+}
+
+impl Core {
+    fn load(dir: &Path) -> Option<Self> {
+        let plugin = if cfg!(windows) {
+            dir.join("plugins").join("audio_filter").join("libcompressor_plugin.dll")
+        } else {
+            dir.join("vlc/plugins/audio_filter/libcompressor_plugin.so")
+        };
+        if !plugin.is_file() {
+            return None;
+        }
+        let lib = open_library(dir, if cfg!(windows) { "libvlccore.dll" } else { "libvlccore.so.9" }).ok()?;
+        unsafe {
+            Some(Core {
+                set: *lib.get(b"var_SetChecked\0").ok()?,
+                children: *lib.get(b"vlc_list_children\0").ok()?,
+                release: *lib.get(b"vlc_list_release\0").ok()?,
+                _lib: lib,
+            })
+        }
+    }
+
+    /// Filtre du son qui s'ouvrira, et de celui déjà ouvert.
+    unsafe fn filter(&self, player: Ptr, name: &CStr) {
+        const TEXT: c_int = 0x40;
+        let variable = c"audio-filter".as_ptr();
+        (self.set)(player, variable, TEXT, name.as_ptr());
+        let list = (self.children)(player);
+        let Some(all) = list.as_ref() else { return };
+        for i in 0..all.count.max(0) as usize {
+            let object = *all.values.add(i);
+            // Le premier champ d'un objet de VLC est son genre.
+            let kind = *(object as *const *const c_char);
+            if !kind.is_null() && CStr::from_ptr(kind) == c"audio output" {
+                (self.set)(object, variable, TEXT, name.as_ptr());
+            }
+        }
+        (self.release)(list);
+    }
+}
+
 /// Où dessiner l'image.
 #[derive(Clone, Copy)]
 pub enum Surface {
@@ -92,6 +160,8 @@ pub enum Surface {
 /// Un film ouvert. libvlc accepte les appels depuis n'importe quel fil.
 pub struct Player {
     api: Api,
+    /// Absent : VLC trop différent, le régulateur n'est pas proposé.
+    core: Option<Core>,
     instance: Ptr,
     player: Ptr,
 }
@@ -99,17 +169,17 @@ pub struct Player {
 unsafe impl Send for Player {}
 unsafe impl Sync for Player {}
 
-fn open_library(dir: &Path) -> Result<Library, String> {
+fn open_library(dir: &Path, name: &str) -> Result<Library, String> {
     #[cfg(windows)]
     {
         use libloading::os::windows::{Library as Dll, LOAD_WITH_ALTERED_SEARCH_PATH};
         // Cherche libvlccore.dll à côté de libvlc.dll, pas à côté de Medflix.
-        unsafe { Dll::load_with_flags(dir.join("libvlc.dll"), LOAD_WITH_ALTERED_SEARCH_PATH) }
+        unsafe { Dll::load_with_flags(dir.join(name), LOAD_WITH_ALTERED_SEARCH_PATH) }
             .map(Library::from)
             .map_err(|e| e.to_string())
     }
     #[cfg(not(windows))]
-    unsafe { Library::new(dir.join("libvlc.so.5")) }.map_err(|e| e.to_string())
+    unsafe { Library::new(dir.join(name)) }.map_err(|e| e.to_string())
 }
 
 fn c_text(text: &str) -> Result<CString, String> {
@@ -123,13 +193,16 @@ impl Player {
         if matches!(surface, Surface::Hwnd(0) | Surface::X11(0)) {
             return Err("fenêtre du film introuvable".into());
         }
-        let api = unsafe { Api::load(open_library(dir)?)? };
+        let api = unsafe { Api::load(open_library(dir, if cfg!(windows) { "libvlc.dll" } else { "libvlc.so.5" })?)? };
         let version = unsafe { CStr::from_ptr((api.get_version)()) }.to_string_lossy().into_owned();
         // VLC 4 change la signature de plusieurs fonctions : seule la branche 3 est sûre.
         if !version.starts_with("3.") {
             return Err(format!("version de VLC non prise en charge : {version}"));
         }
-        let args: Vec<CString> = options.iter().map(|o| c_text(o)).collect::<Result<_, _>>()?;
+        let core = Some(dir).filter(|_| version.starts_with("3.0.")).and_then(Core::load);
+        // VLC refuse de démarrer avec les réglages d'un filtre qu'il n'a pas.
+        let calm = CALM.iter().filter(|_| core.is_some()).copied();
+        let args: Vec<CString> = options.iter().map(String::as_str).chain(calm).map(c_text).collect::<Result<_, _>>()?;
         let argv: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
         let path = c_text(file)?;
         let start = c_text(&format!(":start-time={}", start_ms / 1000))?;
@@ -159,7 +232,7 @@ impl Player {
             // Souris et clavier : c'est la fenêtre des boutons qui les reçoit.
             (api.video_set_mouse_input)(player, 0);
             (api.video_set_key_input)(player, 0);
-            Ok(Player { api, instance, player })
+            Ok(Player { api, core, instance, player })
         }
     }
 
@@ -201,6 +274,15 @@ impl Player {
     }
     pub fn set_volume(&self, percent: i32) {
         unsafe { (self.api.audio_set_volume)(self.player, percent.clamp(0, 100)) };
+    }
+    pub fn can_calm(&self) -> bool {
+        self.core.is_some()
+    }
+    /// Régulateur de son, avant ou pendant la lecture.
+    pub fn calm(&self, on: bool) {
+        if let Some(core) = &self.core {
+            unsafe { core.filter(self.player, if on { c"compressor" } else { c"" }) };
+        }
     }
     pub fn audio(&self) -> i32 {
         unsafe { (self.api.audio_get_track)(self.player) }
@@ -245,5 +327,76 @@ impl Drop for Player {
             (self.api.media_player_release)(self.player);
             (self.api.release)(self.instance);
         }
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const RATE: usize = 48_000;
+
+    /// Une « voix » (1 kHz, -28 dB) puis une « explosion » (-9 dB), trois secondes chacune.
+    fn sound(path: &Path) {
+        let samples = (0..RATE * 6).flat_map(|i| {
+            let level = if i < RATE * 3 { -28.0 } else { -9.0 };
+            let peak = 10f64.powf(level / 20.0) * std::f64::consts::SQRT_2;
+            let x = (peak * (i as f64 / RATE as f64 * 1000.0 * std::f64::consts::TAU).sin() * 32767.0) as i16;
+            [x, x]
+        });
+        let data: Vec<u8> = samples.flat_map(i16::to_le_bytes).collect();
+        let mut out = b"RIFF".to_vec();
+        out.extend((36 + data.len() as u32).to_le_bytes());
+        out.extend(b"WAVEfmt ");
+        out.extend(16u32.to_le_bytes());
+        out.extend([1u16, 2].iter().flat_map(|n| n.to_le_bytes()));
+        out.extend([RATE as u32, RATE as u32 * 4].iter().flat_map(|n| n.to_le_bytes()));
+        out.extend([4u16, 16].iter().flat_map(|n| n.to_le_bytes()));
+        out.extend(b"data");
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend(data);
+        std::fs::write(path, out).unwrap();
+    }
+
+    /// Niveaux (dB) de la voix et de l'explosion dans ce que VLC aurait envoyé aux enceintes.
+    fn levels(engine: &Path, dir: &Path, calm: bool) -> [f64; 2] {
+        let (from, to) = (dir.join("son.wav"), dir.join("enceintes.wav"));
+        sound(&from);
+        let _ = std::fs::remove_file(&to);
+        let options = ["--no-video".into(), "--aout=afile".into(), "--audiofile-format=s16".into(), format!("--audiofile-file={}", to.display())];
+        let p = Player::open(engine, &options, &from.to_string_lossy(), 0, Surface::X11(1)).unwrap();
+        assert!(p.can_calm(), "régulateur absent de ce VLC");
+        p.calm(calm);
+        p.play();
+        let begun = Instant::now();
+        while p.state() != State::Ended && begun.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        p.stop();
+        drop(p);
+        let bytes = std::fs::read(&to).unwrap();
+        let start = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+        let left: Vec<f64> = bytes[start..].chunks_exact(4).map(|c| i16::from_le_bytes([c[0], c[1]]) as f64 / 32768.0).collect();
+        [0.5, 3.5].map(|s| {
+            let part = &left[(s * RATE as f64) as usize..][..RATE * 2];
+            20.0 * (part.iter().map(|x| x * x).sum::<f64>() / part.len() as f64).sqrt().log10()
+        })
+    }
+
+    /// Mesure le régulateur avec un vrai VLC (voir aussi film.rs, sous Windows).
+    pub fn regulator(engine: &Path, dir: &Path) {
+        let ([voice, boom], [calm_voice, calm_boom]) = (levels(engine, dir, false), levels(engine, dir, true));
+        println!("::notice::Régulateur : voix {voice:.1} → {calm_voice:.1} dB, explosion {boom:.1} → {calm_boom:.1} dB");
+        assert!((voice + 28.0).abs() < 0.5 && (boom + 9.0).abs() < 0.5, "sans régulateur, le son doit rester intact");
+        assert!(calm_voice - voice > 5.0, "voix pas assez relevée");
+        assert!(boom - calm_boom > 3.0, "explosion pas assez adoucie");
+    }
+
+    #[test]
+    #[ignore = "demande VLC"]
+    #[cfg(not(windows))]
+    fn regulateur_de_son() {
+        regulator(Path::new("/usr/lib/x86_64-linux-gnu"), &std::env::temp_dir());
     }
 }

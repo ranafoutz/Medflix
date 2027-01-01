@@ -1,6 +1,6 @@
 [package]
 name = "medflix"
-version = "1.1.0"
+version = "1.2.0"
 description = "Medflix sur le bureau : affiche le site et ouvre les films dans VLC"
 authors = ["Mederic"]
 edition = "2021"
@@ -27,7 +27,7 @@ libloading = "0.9"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Power", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Power", "Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 # Essai de l'annulation : un faux OneDrive, dans les tests seulement.
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Storage_CloudFilters", "Win32_System_CorrelationVector"] }
